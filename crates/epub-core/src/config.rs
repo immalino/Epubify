@@ -104,6 +104,136 @@ impl FromStr for OnChapterFailure {
     }
 }
 
+/// Output mode for generated EPUB content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    #[default]
+    FullTranslation,
+    Bilingual,
+    LanguageLearning,
+}
+
+impl fmt::Display for OutputMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OutputMode::FullTranslation => write!(f, "full"),
+            OutputMode::Bilingual => write!(f, "bilingual"),
+            OutputMode::LanguageLearning => write!(f, "learning"),
+        }
+    }
+}
+
+impl FromStr for OutputMode {
+    type Err = EpubError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" | "full_translation" => Ok(OutputMode::FullTranslation),
+            "bilingual" => Ok(OutputMode::Bilingual),
+            "learning" | "language_learning" => Ok(OutputMode::LanguageLearning),
+            other => Err(EpubError::Config(format!("Unknown output mode: {other}"))),
+        }
+    }
+}
+
+/// Ordering of original and translated text in Bilingual mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BilingualOrder {
+    #[default]
+    OriginalFirst,
+    TranslationFirst,
+}
+
+impl fmt::Display for BilingualOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BilingualOrder::OriginalFirst => write!(f, "original_first"),
+            BilingualOrder::TranslationFirst => write!(f, "translation_first"),
+        }
+    }
+}
+
+impl FromStr for BilingualOrder {
+    type Err = EpubError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "original_first" | "orig" => Ok(BilingualOrder::OriginalFirst),
+            "translation_first" | "trans" => Ok(BilingualOrder::TranslationFirst),
+            other => Err(EpubError::Config(format!(
+                "Unknown bilingual order: {other}"
+            ))),
+        }
+    }
+}
+
+/// Granularity for bilingual alignment and language-learning notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentGranularity {
+    #[default]
+    PerParagraph,
+    PerSentence,
+}
+
+impl fmt::Display for SegmentGranularity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SegmentGranularity::PerParagraph => write!(f, "paragraph"),
+            SegmentGranularity::PerSentence => write!(f, "sentence"),
+        }
+    }
+}
+
+impl FromStr for SegmentGranularity {
+    type Err = EpubError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "paragraph" | "per_paragraph" => Ok(SegmentGranularity::PerParagraph),
+            "sentence" | "per_sentence" => Ok(SegmentGranularity::PerSentence),
+            other => Err(EpubError::Config(format!("Unknown granularity: {other}"))),
+        }
+    }
+}
+
+/// Learner proficiency level for Language Learning mode explanations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProficiencyLevel {
+    #[default]
+    Beginner,
+    Intermediate,
+    Advanced,
+}
+
+impl fmt::Display for ProficiencyLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProficiencyLevel::Beginner => write!(f, "beginner"),
+            ProficiencyLevel::Intermediate => write!(f, "intermediate"),
+            ProficiencyLevel::Advanced => write!(f, "advanced"),
+        }
+    }
+}
+
+impl FromStr for ProficiencyLevel {
+    type Err = EpubError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "beginner" | "pemula" => Ok(ProficiencyLevel::Beginner),
+            "intermediate" | "menengah" => Ok(ProficiencyLevel::Intermediate),
+            "advanced" | "mahir" => Ok(ProficiencyLevel::Advanced),
+            other => Err(EpubError::Config(format!(
+                "Unknown proficiency level: {other}"
+            ))),
+        }
+    }
+}
+
 /// Test if a directory is writable by attempting to create and remove a temp file.
 pub fn is_directory_writable(dir_path: &Path) -> bool {
     if std::fs::create_dir_all(dir_path).is_err() {
@@ -276,6 +406,10 @@ pub struct Config {
     pub translate_metadata: bool,
     pub dry_run: bool,
     pub verbose: bool,
+    pub output_mode: OutputMode,
+    pub bilingual_order: BilingualOrder,
+    pub granularity: SegmentGranularity,
+    pub proficiency_level: ProficiencyLevel,
 }
 
 impl Default for Config {
@@ -304,6 +438,10 @@ impl Default for Config {
             translate_metadata: false,
             dry_run: false,
             verbose: false,
+            output_mode: OutputMode::FullTranslation,
+            bilingual_order: BilingualOrder::OriginalFirst,
+            granularity: SegmentGranularity::PerParagraph,
+            proficiency_level: ProficiencyLevel::Beginner,
         }
     }
 }
@@ -334,6 +472,10 @@ pub struct ConfigOverrides {
     pub translate_metadata: Option<bool>,
     pub dry_run: Option<bool>,
     pub verbose: Option<bool>,
+    pub output_mode: Option<OutputMode>,
+    pub bilingual_order: Option<BilingualOrder>,
+    pub granularity: Option<SegmentGranularity>,
+    pub proficiency_level: Option<ProficiencyLevel>,
 }
 
 impl Config {
@@ -492,6 +634,18 @@ impl Config {
         }
         if let Some(v) = overrides.verbose {
             cfg.verbose = v;
+        }
+        if let Some(v) = overrides.output_mode {
+            cfg.output_mode = v;
+        }
+        if let Some(v) = overrides.bilingual_order {
+            cfg.bilingual_order = v;
+        }
+        if let Some(v) = overrides.granularity {
+            cfg.granularity = v;
+        }
+        if let Some(v) = overrides.proficiency_level {
+            cfg.proficiency_level = v;
         }
 
         cfg

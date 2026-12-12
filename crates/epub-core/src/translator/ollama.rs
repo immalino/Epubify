@@ -9,7 +9,8 @@ use crate::config::Config;
 use crate::error::{EpubError, Result};
 use crate::glossary::Glossary;
 use crate::translator::{
-    strip_json_code_fences, SegmentInput, TranslationBatchResponse, Translator,
+    build_mode_instructions, parse_translation_response, requires_structured_output,
+    strip_json_code_fences, SegmentInput, Translator,
 };
 
 /// Translates text segments via local Ollama HTTP API (`/api/chat`).
@@ -51,13 +52,25 @@ impl OllamaTranslator {
             .map(Glossary::format_for_prompt)
             .unwrap_or_default();
 
+        let mode_section = build_mode_instructions(&self.config);
+        let format_line = if requires_structured_output(&self.config) {
+            "Follow the structured JSON output format described below."
+        } else {
+            "Return ONLY valid JSON: {\"translations\": [{\"id\": \"...\", \"text\": \"...\"}]}."
+        };
+
         let mut instruction = format!(
             "You are a professional literary translator from {} to {}.\n\
             Your goal is to accurately convey the meaning of the source text while maintaining a natural, literary tone.\n\
             Preserve all inline HTML tags (<em>, <strong>, <i>, <b>, <span>, <a>) wrapping the corresponding translated words.\n\
-            Return ONLY valid JSON: {{\"translations\": [{{\"id\": \"...\", \"text\": \"...\"}}]}}.",
-            self.config.source_lang, self.config.target_lang
+            {}",
+            self.config.source_lang, self.config.target_lang, format_line
         );
+
+        if !mode_section.trim().is_empty() {
+            instruction.push_str("\n\n");
+            instruction.push_str(mode_section.trim());
+        }
 
         if !glossary_part.trim().is_empty() {
             instruction.push_str("\n\n");
@@ -156,15 +169,8 @@ impl Translator for OllamaTranslator {
             match self.call_chat(segments, prev_context).await {
                 Ok(raw_content) => {
                     let clean = strip_json_code_fences(&raw_content);
-                    match serde_json::from_str::<TranslationBatchResponse>(clean) {
-                        Ok(parsed) => {
-                            let mut map = HashMap::new();
-                            for item in parsed.translations {
-                                let text_val = item.text.trim();
-                                if expected_ids.contains(&item.id) && !text_val.is_empty() {
-                                    map.insert(item.id, text_val.to_string());
-                                }
-                            }
+                    match parse_translation_response(clean, &self.config, &expected_ids) {
+                        Ok(map) => {
                             if map.len() == expected_ids.len() {
                                 return Ok(map);
                             }

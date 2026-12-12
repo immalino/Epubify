@@ -4,7 +4,9 @@ use std::sync::OnceLock;
 use regex::Regex;
 use scraper::Html;
 
+use crate::config::{BilingualOrder, OutputMode};
 use crate::error::{EpubError, Result};
+use crate::translator::{parse_structured_payload, StructuredUnit};
 
 pub const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
 
@@ -35,6 +37,7 @@ pub const SKIP_TAGS: &[&str] = &["head", "script", "style", "svg", "math", "pre"
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranslatableSegment {
     pub id: String,
+    pub tag_name: String,
     pub inner_html: String,
     pub plain_text: String,
     pub char_count: usize,
@@ -155,6 +158,7 @@ impl XHTMLTextMapper {
                 seg_index += 1;
                 segments.push(TranslatableSegment {
                     id,
+                    tag_name: tag,
                     inner_html: clean_inner,
                     char_count: plain.chars().count(),
                     plain_text: plain,
@@ -172,15 +176,33 @@ impl XHTMLTextMapper {
     }
 
     /// Replace segment contents with validated/recovered translated fragments
-    /// and serialize back to UTF-8 XHTML bytes.
+    /// and serialize back to UTF-8 XHTML bytes (Full Translation mode).
     pub fn apply_translations(
         &self,
         doc: &ParsedXhtml,
         segments: &[TranslatableSegment],
         translations: &HashMap<String, String>,
     ) -> Result<Vec<u8>> {
+        self.apply_translations_with_mode(
+            doc,
+            segments,
+            translations,
+            OutputMode::FullTranslation,
+            BilingualOrder::OriginalFirst,
+        )
+    }
+
+    /// Replace segment contents according to [`OutputMode`] and [`BilingualOrder`].
+    pub fn apply_translations_with_mode(
+        &self,
+        doc: &ParsedXhtml,
+        segments: &[TranslatableSegment],
+        translations: &HashMap<String, String>,
+        output_mode: OutputMode,
+        bilingual_order: BilingualOrder,
+    ) -> Result<Vec<u8>> {
         let src = &doc.sanitized_xml;
-        let mut out = String::with_capacity(src.len());
+        let mut out = String::with_capacity(src.len() + 1024);
         let mut cursor = 0usize;
 
         for seg in segments {
@@ -196,8 +218,14 @@ impl XHTMLTextMapper {
                 if trimmed.is_empty() {
                     out.push_str(&src[start..end]);
                 } else {
-                    let safe_fragment = recover_or_validate_fragment(trimmed);
-                    out.push_str(&safe_fragment);
+                    let rendered = render_segment_fragment(
+                        &src[start..end],
+                        trimmed,
+                        &seg.tag_name,
+                        output_mode,
+                        bilingual_order,
+                    );
+                    out.push_str(&rendered);
                 }
             } else {
                 out.push_str(&src[start..end]);
@@ -207,6 +235,11 @@ impl XHTMLTextMapper {
         }
 
         out.push_str(&src[cursor..]);
+
+        if output_mode != OutputMode::FullTranslation {
+            out = inject_epubify_styles(out);
+        }
+
         Ok(out.into_bytes())
     }
 }
@@ -372,6 +405,99 @@ fn escape_xml_text(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn render_bilingual_pair(orig: &str, trans: &str, order: BilingualOrder) -> String {
+    let (first, second) = match order {
+        BilingualOrder::OriginalFirst => (orig, trans),
+        BilingualOrder::TranslationFirst => (trans, orig),
+    };
+    format!(
+        r#"<span class="epubify-primary">{first}</span><br /><span class="epubify-secondary">{second}</span>"#
+    )
+}
+
+fn render_structured_items(
+    items: &[StructuredUnit],
+    tag_name: &str,
+    output_mode: OutputMode,
+    bilingual_order: BilingualOrder,
+) -> String {
+    let is_title = tag_name == "title";
+    let is_heading = matches!(tag_name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+
+    if is_title {
+        return items
+            .iter()
+            .map(|u| recover_or_validate_fragment(u.trans.trim()))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+
+    let mut parts = Vec::with_capacity(items.len());
+    for unit in items {
+        let orig = recover_or_validate_fragment(unit.orig.trim());
+        let trans = recover_or_validate_fragment(unit.trans.trim());
+        if output_mode == OutputMode::LanguageLearning && !is_heading {
+            let mut block = format!(
+                r#"<span class="epubify-primary">{orig}</span><br /><span class="epubify-secondary">{trans}</span>"#
+            );
+            if let Some(note) = unit.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let safe_note = recover_or_validate_fragment(note);
+                block.push_str(&format!(
+                    r#"<span class="epubify-note"><strong>Catatan:</strong> {safe_note}</span>"#
+                ));
+            }
+            parts.push(block);
+        } else {
+            parts.push(render_bilingual_pair(&orig, &trans, bilingual_order));
+        }
+    }
+    parts.join("<br />")
+}
+
+fn render_segment_fragment(
+    orig_raw: &str,
+    trans_raw: &str,
+    tag_name: &str,
+    output_mode: OutputMode,
+    bilingual_order: BilingualOrder,
+) -> String {
+    if let Some(payload) = parse_structured_payload(trans_raw) {
+        if !payload.items.is_empty() {
+            return render_structured_items(&payload.items, tag_name, output_mode, bilingual_order);
+        }
+    }
+
+    let safe_trans = recover_or_validate_fragment(trans_raw);
+    if output_mode == OutputMode::FullTranslation || tag_name == "title" {
+        return safe_trans;
+    }
+
+    let safe_orig = recover_or_validate_fragment(orig_raw.trim());
+    render_bilingual_pair(&safe_orig, &safe_trans, bilingual_order)
+}
+
+fn inject_epubify_styles(xhtml: String) -> String {
+    if xhtml.contains("epubify-secondary") && xhtml.contains(".epubify-secondary") {
+        return xhtml;
+    }
+    let style_block = concat!(
+        "<style type=\"text/css\">",
+        ".epubify-secondary{display:inline-block;opacity:0.78;font-size:0.94em;margin-top:0.2em;}",
+        ".epubify-note{display:block;margin:0.4em 0 0.75em 0;padding:0.45em 0.75em;",
+        "border-left:3px solid #0C66E4;background:rgba(12,102,228,0.08);font-size:0.88em;}",
+        "</style>"
+    );
+    if let Some(pos) = xhtml.to_ascii_lowercase().find("</head>") {
+        let mut out = String::with_capacity(xhtml.len() + style_block.len());
+        out.push_str(&xhtml[..pos]);
+        out.push_str(style_block);
+        out.push_str(&xhtml[pos..]);
+        out
+    } else {
+        xhtml
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +609,80 @@ mod tests {
         );
         assert!(out_str.contains("<em>dunia</em>"));
         assert!(out_str.contains("Tom &amp; Jerry"));
+    }
+
+    #[test]
+    fn test_apply_translations_bilingual_and_learning_modes() {
+        use crate::translator::{encode_structured_payload, StructuredSegmentPayload};
+
+        let xhtml = br#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Book</title></head>
+  <body>
+    <h1>Chapter One</h1>
+    <p>Hello world. Goodbye moon.</p>
+  </body>
+</html>"#;
+
+        let mapper = XHTMLTextMapper::default();
+        let (doc, segments) = mapper.extract_segments(xhtml).expect("extract");
+        assert_eq!(segments.len(), 2);
+
+        // Mode 2: Bilingual PerParagraph (TranslationFirst)
+        let mut t_para = HashMap::new();
+        t_para.insert("s0001".to_string(), "Bab Satu".to_string());
+        t_para.insert(
+            "s0002".to_string(),
+            "Halo dunia. Selamat tinggal bulan.".to_string(),
+        );
+        let out_bi = mapper
+            .apply_translations_with_mode(
+                &doc,
+                &segments,
+                &t_para,
+                OutputMode::Bilingual,
+                BilingualOrder::TranslationFirst,
+            )
+            .expect("bilingual");
+        let out_bi_str = String::from_utf8(out_bi).unwrap();
+        assert!(roxmltree::Document::parse(&out_bi_str).is_ok());
+        assert!(out_bi_str.contains("Bab Satu"));
+        assert!(out_bi_str.contains(".epubify-secondary"));
+        let trans_pos = out_bi_str.find("Halo dunia.").unwrap();
+        let orig_pos = out_bi_str.find("Hello world.").unwrap();
+        assert!(trans_pos < orig_pos);
+
+        // Mode 3: LanguageLearning with structured sentence notes
+        let payload = encode_structured_payload(&StructuredSegmentPayload {
+            items: vec![
+                StructuredUnit {
+                    orig: "Hello world.".to_string(),
+                    trans: "Halo dunia.".to_string(),
+                    note: Some("Sapaan umum dalam bahasa Inggris.".to_string()),
+                },
+                StructuredUnit {
+                    orig: "Goodbye moon.".to_string(),
+                    trans: "Selamat tinggal bulan.".to_string(),
+                    note: Some("Ungkapan perpisahan.".to_string()),
+                },
+            ],
+        });
+        let mut t_learn = HashMap::new();
+        t_learn.insert("s0001".to_string(), "Bab Satu".to_string());
+        t_learn.insert("s0002".to_string(), payload);
+
+        let out_learn = mapper
+            .apply_translations_with_mode(
+                &doc,
+                &segments,
+                &t_learn,
+                OutputMode::LanguageLearning,
+                BilingualOrder::OriginalFirst,
+            )
+            .expect("learning");
+        let out_learn_str = String::from_utf8(out_learn).unwrap();
+        assert!(roxmltree::Document::parse(&out_learn_str).is_ok());
+        assert!(out_learn_str.contains("epubify-note"));
+        assert!(out_learn_str.contains("Sapaan umum dalam bahasa Inggris."));
     }
 }

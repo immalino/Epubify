@@ -365,7 +365,7 @@ impl TranslationRunner {
             for (batch_idx, batch) in batches.iter().enumerate() {
                 let batch_id = format!("b{:04}", batch_idx + 1);
                 let item_ids: Vec<String> = batch.iter().map(|s| s.id.clone()).collect();
-                let source_hash = compute_batch_source_hash(batch);
+                let source_hash = compute_batch_source_hash_for_config(batch, config);
 
                 if (options.resume || options.retry_failed)
                     && checkpoint.is_batch_completed(&href, &batch_id, &source_hash)
@@ -474,8 +474,13 @@ impl TranslationRunner {
             }
 
             if chapter_ok {
-                let translated_xhtml =
-                    mapper.apply_translations(&doc, &segments, &chapter_translations)?;
+                let translated_xhtml = mapper.apply_translations_with_mode(
+                    &doc,
+                    &segments,
+                    &chapter_translations,
+                    config.output_mode,
+                    config.bilingual_order,
+                )?;
                 modified_files.insert(zip_path, translated_xhtml);
                 checkpoint.mark_chapter_completed(&href)?;
                 completed_chapters += 1;
@@ -540,6 +545,29 @@ impl TranslationRunner {
 /// Deterministic content hash for a batch of segments.
 pub fn compute_batch_source_hash(batch: &[TranslatableSegment]) -> String {
     let mut joined = String::new();
+    for seg in batch {
+        joined.push_str(&seg.id);
+        joined.push(':');
+        joined.push_str(&seg.inner_html);
+        joined.push('\n');
+    }
+    compute_content_hash(joined.as_bytes())
+}
+
+/// Deterministic content hash for a batch of segments scoped by output mode settings.
+pub fn compute_batch_source_hash_for_config(
+    batch: &[TranslatableSegment],
+    config: &Config,
+) -> String {
+    if config.output_mode == crate::config::OutputMode::FullTranslation
+        && config.granularity == crate::config::SegmentGranularity::PerParagraph
+    {
+        return compute_batch_source_hash(batch);
+    }
+    let mut joined = format!(
+        "mode={}|gran={}|prof={}\n",
+        config.output_mode, config.granularity, config.proficiency_level
+    );
     for seg in batch {
         joined.push_str(&seg.id);
         joined.push(':');

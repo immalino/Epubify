@@ -12,14 +12,17 @@ pub use checkpoint::{
     compute_content_hash, compute_file_hash, BatchRecord, BatchStatus, ChapterRecord,
     CheckpointManager, CheckpointSummary,
 };
-pub use config::{Config, ConfigOverrides, OnChapterFailure, Provider, RotateStrategy};
+pub use config::{
+    BilingualOrder, Config, ConfigOverrides, OnChapterFailure, OutputMode, ProficiencyLevel,
+    Provider, RotateStrategy, SegmentGranularity,
+};
 pub use epub::{parse_chapter_filter, EPUBBook, EPUBBuilder, EPUBParser, ManifestItem, SpineItem};
 pub use error::{EpubError, Result};
 pub use glossary::Glossary;
 pub use runner::{
-    compute_batch_source_hash, ChannelCallback, ChapterInfo, DryRunStats, EpubInspection,
-    NoopCallback, TranslateOptions, TranslationCallback, TranslationEvent, TranslationResult,
-    TranslationRunner,
+    compute_batch_source_hash, compute_batch_source_hash_for_config, ChannelCallback, ChapterInfo,
+    DryRunStats, EpubInspection, NoopCallback, TranslateOptions, TranslationCallback,
+    TranslationEvent, TranslationResult, TranslationRunner,
 };
 pub use text_mapper::{
     auto_close_void_tags, clean_inner_for_prompt, sanitize_xml_entities, ParsedXhtml,

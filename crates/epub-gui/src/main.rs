@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod state;
+mod theme;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,10 +11,12 @@ use std::sync::Arc;
 use eframe::egui;
 use epub_core::config::mask_key;
 use epub_core::{
-    compute_file_hash, create_translator, ChannelCallback, CheckpointManager, OnChapterFailure,
-    Provider, RotateStrategy, TranslateOptions, TranslationEvent, TranslationRunner,
+    compute_file_hash, create_translator, BilingualOrder, ChannelCallback, CheckpointManager,
+    OnChapterFailure, OutputMode, ProficiencyLevel, Provider, RotateStrategy, SegmentGranularity,
+    TranslateOptions, TranslationEvent, TranslationRunner,
 };
 use state::{ActiveTab, AppState};
+use theme::TrelloTheme;
 
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt().init();
@@ -238,531 +241,856 @@ impl eframe::App for EpubifyApp {
         self.poll_worker_messages(ctx);
         self.ensure_cover_texture(ctx);
 
-        if self.state.dark_mode {
-            ctx.set_visuals(egui::Visuals::dark());
-        } else {
-            ctx.set_visuals(egui::Visuals::light());
-        }
+        let theme = TrelloTheme::from_dark_mode(self.state.dark_mode);
+        theme.apply_visuals(ctx);
 
-        egui::TopBottomPanel::top("top_nav").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Epubify");
-                ui.separator();
-                ui.selectable_value(
-                    &mut self.state.active_tab,
-                    ActiveTab::Translate,
-                    "1. Penerjemahan",
-                );
-                ui.selectable_value(
-                    &mut self.state.active_tab,
-                    ActiveTab::Bilingual,
-                    "2. Editor Bilingual",
-                );
-                ui.selectable_value(
-                    &mut self.state.active_tab,
-                    ActiveTab::Glossary,
-                    "3. Glosarium",
-                );
-                ui.selectable_value(
-                    &mut self.state.active_tab,
-                    ActiveTab::Settings,
-                    "4. Pengaturan & API",
-                );
-                ui.selectable_value(
-                    &mut self.state.active_tab,
-                    ActiveTab::Validator,
-                    "5. Validasi EPUB",
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if self.state.dark_mode {
-                        "Tema Terang"
-                    } else {
-                        "Tema Gelap"
-                    };
-                    if ui.button(label).clicked() {
-                        self.state.dark_mode = !self.state.dark_mode;
+        let header_frame = egui::Frame::none()
+            .fill(theme.header_bg)
+            .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+            .inner_margin(egui::Margin::symmetric(16.0, 10.0));
+
+        egui::TopBottomPanel::top("top_nav")
+            .frame(header_frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    egui::Frame::none()
+                        .fill(theme.cta_blue)
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("EPUBIFY")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            );
+                        });
+                    ui.add_space(6.0);
+
+                    let tabs = [
+                        (ActiveTab::Translate, "Penerjemahan"),
+                        (ActiveTab::Bilingual, "Editor Bilingual"),
+                        (ActiveTab::Glossary, "Glosarium"),
+                        (ActiveTab::Settings, "Pengaturan & API"),
+                        (ActiveTab::Validator, "Validasi EPUB"),
+                    ];
+                    for (tab, label) in tabs {
+                        let active = self.state.active_tab == tab;
+                        let btn = if active {
+                            theme.primary_button(label)
+                        } else {
+                            theme.secondary_button(label)
+                        };
+                        if ui.add(btn).clicked() {
+                            self.state.active_tab = tab;
+                        }
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if self.state.dark_mode {
+                            "Mode Terang"
+                        } else {
+                            "Mode Gelap"
+                        };
+                        if ui.add(theme.secondary_button(label)).clicked() {
+                            self.state.dark_mode = !self.state.dark_mode;
+                        }
+                    });
                 });
             });
-        });
 
-        egui::CentralPanel::default().show(ctx, |ui| match self.state.active_tab {
-            ActiveTab::Translate => self.render_tab_translate(ui, ctx),
-            ActiveTab::Bilingual => self.render_tab_bilingual(ui),
-            ActiveTab::Glossary => self.render_tab_glossary(ui),
-            ActiveTab::Settings => self.render_tab_settings(ui, ctx),
-            ActiveTab::Validator => self.render_tab_validator(ui),
-        });
+        let central_frame = egui::Frame::none()
+            .fill(theme.board_bg)
+            .inner_margin(egui::Margin::same(16.0));
+
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("main_board_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.state.active_tab {
+                        ActiveTab::Translate => self.render_tab_translate(ui, ctx, &theme),
+                        ActiveTab::Bilingual => self.render_tab_bilingual(ui, &theme),
+                        ActiveTab::Glossary => self.render_tab_glossary(ui, &theme),
+                        ActiveTab::Settings => self.render_tab_settings(ui, ctx, &theme),
+                        ActiveTab::Validator => self.render_tab_validator(ui, &theme),
+                    });
+            });
     }
 }
 
 impl EpubifyApp {
-    fn render_tab_translate(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            if ui.button("Pilih File EPUB...").clicked() {
-                self.open_epub_file();
-            }
-            if let Some(p) = &self.state.epub_path {
-                ui.label(format!("Sumber: {}", p.display()));
-            } else {
-                ui.label("Belum ada file EPUB dipilih.");
-            }
-        });
-
-        ui.separator();
-
-        if let Some(info) = &self.state.inspection {
+    fn render_tab_translate(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, theme: &TrelloTheme) {
+        // 1. Book Overview Card
+        theme.card_frame(false).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(tex) = &self.cover_texture {
-                    ui.image((tex.id(), egui::vec2(96.0, 140.0)));
+                    ui.image((tex.id(), egui::vec2(72.0, 106.0)));
+                    ui.add_space(8.0);
                 }
                 ui.vertical(|ui| {
-                    ui.heading(&info.title);
-                    ui.label(format!("Penulis: {}", info.creator));
-                    ui.label(format!(
-                        "Bahasa: {} | Bab: {} | Segmen: {} | Karakter: {}",
-                        info.language,
-                        info.chapters.len(),
-                        info.total_segments,
-                        info.total_chars
-                    ));
-                });
-            });
-            ui.separator();
-        }
-
-        ui.horizontal(|ui| {
-            if ui.button("Pilih Semua").clicked() {
-                self.state.select_all_chapters(true);
-            }
-            if ui.button("Hapus Pilihan").clicked() {
-                self.state.select_all_chapters(false);
-            }
-            ui.checkbox(&mut self.state.resume_enabled, "Resume Checkpoint");
-            ui.checkbox(&mut self.state.retry_failed_enabled, "Retry Failed");
-        });
-
-        egui::ScrollArea::vertical()
-            .id_salt("chapters_scroll")
-            .max_height(210.0)
-            .show(ui, |ui| {
-                egui::Grid::new("chapters_grid")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.strong("Pilih");
-                        ui.strong("#");
-                        ui.strong("File Bab");
-                        ui.strong("Segmen");
-                        ui.strong("Karakter");
-                        ui.strong("Status");
-                        ui.end_row();
-
-                        for ch in &mut self.state.chapters {
-                            ui.checkbox(&mut ch.selected, "");
-                            ui.label(ch.index.to_string());
-                            ui.label(&ch.href);
-                            ui.label(ch.segment_count.to_string());
-                            ui.label(ch.char_count.to_string());
-                            ui.label(&ch.status);
-                            ui.end_row();
+                    ui.horizontal(|ui| {
+                        if ui.add(theme.primary_button("Pilih File EPUB...")).clicked() {
+                            self.open_epub_file();
+                        }
+                        if let Some(p) = &self.state.epub_path {
+                            ui.label(
+                                egui::RichText::new(p.display().to_string())
+                                    .color(theme.text_secondary),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Belum ada file EPUB dipilih.")
+                                    .color(theme.text_muted),
+                            );
                         }
                     });
-            });
 
-        ui.separator();
-
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.state.is_running, egui::Button::new("Dry Run"))
-                .clicked()
-            {
-                if let Some(path) = &self.state.epub_path {
-                    let filter = self.state.selected_chapter_filter();
-                    match TranslationRunner::dry_run(path, &self.state.config, filter.as_deref()) {
-                        Ok(stats) => {
-                            self.state.dry_run_summary = Some(format!(
-                                "Dry Run: {} bab, {} segmen, {} kata, ~{} token, {} batch API",
-                                stats.total_chapters,
-                                stats.total_segments,
-                                stats.total_words,
-                                stats.estimated_tokens,
-                                stats.total_batches
-                            ));
-                        }
-                        Err(e) => {
-                            self.state.push_log(format!("[ERROR] Dry run gagal: {e}"));
-                        }
+                    if let Some(info) = &self.state.inspection {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(&info.title).size(18.0).strong());
+                        ui.label(
+                            egui::RichText::new(format!("Penulis: {}", info.creator))
+                                .color(theme.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            theme.pill(ui, &format!("Bahasa: {}", info.language), theme.accent_blue);
+                            theme.pill(
+                                ui,
+                                &format!("{} Bab", info.chapters.len()),
+                                theme.label_green,
+                            );
+                            theme.pill(
+                                ui,
+                                &format!("{} Segmen", info.total_segments),
+                                theme.label_purple,
+                            );
+                            theme.pill(
+                                ui,
+                                &format!("{} Karakter", info.total_chars),
+                                theme.label_yellow,
+                            );
+                        });
                     }
-                }
-            }
-
-            if ui
-                .add_enabled(!self.state.is_running, egui::Button::new("Mulai Translasi"))
-                .clicked()
-            {
-                self.start_translation(ctx);
-            }
-
-            if ui
-                .add_enabled(self.state.is_running, egui::Button::new("Stop"))
-                .clicked()
-            {
-                if let Some(flag) = &self.state.stop_flag {
-                    flag.store(true, Ordering::Relaxed);
-                }
-            }
+                });
+            });
         });
 
-        if let Some(dry) = &self.state.dry_run_summary {
-            ui.label(dry);
-        }
+        ui.add_space(12.0);
 
-        ui.add(
-            egui::ProgressBar::new(self.state.chapter_progress).text(format!(
-                "Progres Bab: {:.0}%",
-                self.state.chapter_progress * 100.0
-            )),
-        );
-        ui.add(
-            egui::ProgressBar::new(self.state.batch_progress).text(format!(
-                "Progres Batch: {:.0}%",
-                self.state.batch_progress * 100.0
-            )),
-        );
-
-        ui.separator();
-        ui.strong("Log Aktivitas");
-        egui::ScrollArea::vertical()
-            .id_salt("logs_scroll")
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for line in &self.state.logs {
-                    ui.label(line);
-                }
+        // 2. Mode Output Board (3 Trello Cards)
+        theme.column_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Mode Output Buku").size(15.0).strong());
+                ui.label(
+                    egui::RichText::new("Pilih gaya hasil EPUB yang ingin dibuat")
+                        .color(theme.text_muted),
+                );
             });
+            ui.add_space(6.0);
+            self.render_mode_selector(ui, theme);
+        });
+
+        ui.add_space(12.0);
+
+        // 3. Two-Column Trello Board: Daftar Bab | Aksi & Progres
+        ui.columns(2, |cols| {
+            cols[0].vertical(|ui| {
+                theme.column_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Daftar Bab").size(15.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(theme.secondary_button("Hapus Pilihan")).clicked() {
+                                self.state.select_all_chapters(false);
+                            }
+                            if ui.add(theme.secondary_button("Pilih Semua")).clicked() {
+                                self.state.select_all_chapters(true);
+                            }
+                        });
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.state.resume_enabled, "Resume Checkpoint");
+                        ui.checkbox(&mut self.state.retry_failed_enabled, "Retry Failed");
+                    });
+
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("chapters_scroll")
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            for ch in &mut self.state.chapters {
+                                theme.card_frame(ch.selected).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut ch.selected, "");
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{}. {}",
+                                                    ch.index, ch.href
+                                                ))
+                                                .strong(),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} segmen  |  {} karakter",
+                                                    ch.segment_count, ch.char_count
+                                                ))
+                                                .size(11.5)
+                                                .color(theme.text_muted),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                theme.status_pill(ui, &ch.status);
+                                            },
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                });
+            });
+
+            cols[1].vertical(|ui| {
+                theme.column_frame().show(ui, |ui| {
+                    ui.label(egui::RichText::new("Aksi & Progres").size(15.0).strong());
+                    ui.add_space(4.0);
+
+                    theme.card_frame(false).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.state.is_running,
+                                    theme.secondary_button("Dry Run"),
+                                )
+                                .clicked()
+                            {
+                                if let Some(path) = &self.state.epub_path {
+                                    let filter = self.state.selected_chapter_filter();
+                                    match TranslationRunner::dry_run(
+                                        path,
+                                        &self.state.config,
+                                        filter.as_deref(),
+                                    ) {
+                                        Ok(stats) => {
+                                            self.state.dry_run_summary = Some(format!(
+                                                "{} bab | {} segmen | {} kata | ~{} token | {} batch API",
+                                                stats.total_chapters,
+                                                stats.total_segments,
+                                                stats.total_words,
+                                                stats.estimated_tokens,
+                                                stats.total_batches
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.state
+                                                .push_log(format!("[ERROR] Dry run gagal: {e}"));
+                                        }
+                                    }
+                                }
+                            }
+
+                            if ui
+                                .add_enabled(
+                                    !self.state.is_running,
+                                    theme.primary_button("Mulai Translasi"),
+                                )
+                                .clicked()
+                            {
+                                self.start_translation(ctx);
+                            }
+
+                            if ui
+                                .add_enabled(
+                                    self.state.is_running,
+                                    theme.danger_button("Stop"),
+                                )
+                                .clicked()
+                            {
+                                if let Some(flag) = &self.state.stop_flag {
+                                    flag.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        });
+
+                        if let Some(dry) = &self.state.dry_run_summary {
+                            ui.add_space(6.0);
+                            theme.pill(ui, dry, theme.accent_blue);
+                        }
+
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::ProgressBar::new(self.state.chapter_progress).text(format!(
+                                "Progres Bab: {:.0}%",
+                                self.state.chapter_progress * 100.0
+                            )),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::ProgressBar::new(self.state.batch_progress).text(format!(
+                                "Progres Batch: {:.0}%",
+                                self.state.batch_progress * 100.0
+                            )),
+                        );
+                    });
+
+                    ui.add_space(8.0);
+                    theme.card_frame(false).show(ui, |ui| {
+                        ui.label(egui::RichText::new("Log Aktivitas").strong());
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("logs_scroll")
+                            .max_height(155.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in &self.state.logs {
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .size(12.0)
+                                            .color(theme.text_secondary),
+                                    );
+                                }
+                            });
+                    });
+                });
+            });
+        });
     }
 
-    fn render_tab_bilingual(&mut self, ui: &mut egui::Ui) {
+    fn render_mode_selector(&mut self, ui: &mut egui::Ui, theme: &TrelloTheme) {
+        ui.columns(3, |cols| {
+            // Card 1: Full Translation
+            let m1_selected = self.state.config.output_mode == OutputMode::FullTranslation;
+            theme.card_frame(m1_selected).show(&mut cols[0], |ui| {
+                ui.horizontal(|ui| {
+                    theme.pill(ui, "Mode 1", theme.accent_blue);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.radio_value(
+                            &mut self.state.config.output_mode,
+                            OutputMode::FullTranslation,
+                            if m1_selected { "Aktif" } else { "Pilih" },
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Full Terjemahan").size(14.5).strong());
+                ui.label(
+                    egui::RichText::new(
+                        "Mengganti seluruh teks asli dengan hasil terjemahan yang alami.",
+                    )
+                    .size(12.0)
+                    .color(theme.text_secondary),
+                );
+            });
+
+            // Card 2: Bilingual
+            let m2_selected = self.state.config.output_mode == OutputMode::Bilingual;
+            theme.card_frame(m2_selected).show(&mut cols[1], |ui| {
+                ui.horizontal(|ui| {
+                    theme.pill(ui, "Mode 2", theme.label_green);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.radio_value(
+                            &mut self.state.config.output_mode,
+                            OutputMode::Bilingual,
+                            if m2_selected { "Aktif" } else { "Pilih" },
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Terjemahan + Asli (Bilingual)")
+                        .size(14.5)
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new("Menampilkan teks asli dan terjemahan berdampingan.")
+                        .size(12.0)
+                        .color(theme.text_secondary),
+                );
+                if m2_selected {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Urutan:").size(12.0).strong());
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut self.state.config.bilingual_order,
+                            BilingualOrder::OriginalFirst,
+                            "Asli -> Terjemahan",
+                        );
+                        ui.radio_value(
+                            &mut self.state.config.bilingual_order,
+                            BilingualOrder::TranslationFirst,
+                            "Terjemahan -> Asli",
+                        );
+                    });
+                    ui.label(egui::RichText::new("Peletakan:").size(12.0).strong());
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut self.state.config.granularity,
+                            SegmentGranularity::PerParagraph,
+                            "Per Paragraf",
+                        );
+                        ui.radio_value(
+                            &mut self.state.config.granularity,
+                            SegmentGranularity::PerSentence,
+                            "Per Kalimat",
+                        );
+                    });
+                }
+            });
+
+            // Card 3: Language Learning
+            let m3_selected = self.state.config.output_mode == OutputMode::LanguageLearning;
+            theme.card_frame(m3_selected).show(&mut cols[2], |ui| {
+                ui.horizontal(|ui| {
+                    theme.pill(ui, "Mode 3", theme.label_purple);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.radio_value(
+                            &mut self.state.config.output_mode,
+                            OutputMode::LanguageLearning,
+                            if m3_selected { "Aktif" } else { "Pilih" },
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Mode Belajar Bahasa").size(14.5).strong());
+                ui.label(
+                    egui::RichText::new(
+                        "Teks asli + terjemahan + catatan kosakata/grammar sesuai level Anda.",
+                    )
+                    .size(12.0)
+                    .color(theme.text_secondary),
+                );
+                if m3_selected {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Penjelasan per:").size(12.0).strong());
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut self.state.config.granularity,
+                            SegmentGranularity::PerSentence,
+                            "Kalimat",
+                        );
+                        ui.radio_value(
+                            &mut self.state.config.granularity,
+                            SegmentGranularity::PerParagraph,
+                            "Paragraf",
+                        );
+                    });
+                    ui.label(egui::RichText::new("Tingkat Kemahiran:").size(12.0).strong());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(
+                            &mut self.state.config.proficiency_level,
+                            ProficiencyLevel::Beginner,
+                            "Pemula",
+                        );
+                        ui.radio_value(
+                            &mut self.state.config.proficiency_level,
+                            ProficiencyLevel::Intermediate,
+                            "Menengah",
+                        );
+                        ui.radio_value(
+                            &mut self.state.config.proficiency_level,
+                            ProficiencyLevel::Advanced,
+                            "Mahir",
+                        );
+                    });
+                }
+            });
+        });
+    }
+
+    fn render_tab_bilingual(&mut self, ui: &mut egui::Ui, theme: &TrelloTheme) {
         if self.state.chapters.is_empty() {
-            ui.label("Buka file EPUB di Tab 1 terlebih dahulu.");
+            theme.card_frame(false).show(ui, |ui| {
+                ui.label("Buka file EPUB di tab Penerjemahan terlebih dahulu.");
+            });
             return;
         }
 
-        ui.horizontal(|ui| {
-            let current_href = self
-                .state
-                .chapters
-                .get(self.state.selected_bilingual_chapter)
-                .map(|c| c.href.clone())
-                .unwrap_or_default();
+        theme.column_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let current_href = self
+                    .state
+                    .chapters
+                    .get(self.state.selected_bilingual_chapter)
+                    .map(|c| c.href.clone())
+                    .unwrap_or_default();
 
-            let mut next_idx = self.state.selected_bilingual_chapter;
-            egui::ComboBox::from_label("Bab")
-                .selected_text(current_href)
-                .show_ui(ui, |ui| {
-                    for (idx, ch) in self.state.chapters.iter().enumerate() {
-                        ui.selectable_value(
-                            &mut next_idx,
-                            idx,
-                            format!("{}. {}", ch.index, ch.href),
-                        );
-                    }
-                });
-
-            if ui.button("Muat Bab").clicked() || next_idx != self.state.selected_bilingual_chapter
-            {
-                if let Some(cm) = self.active_checkpoint() {
-                    if let Err(e) = self.state.load_bilingual_chapter(next_idx, &cm) {
-                        self.state.bilingual_status_msg = Some(format!("Error: {e}"));
-                    }
-                }
-            }
-
-            ui.label("Cari:");
-            ui.text_edit_singleline(&mut self.state.bilingual_search);
-
-            if ui.button("Simpan Perubahan ke Cache").clicked() {
-                if let Some(mut cm) = self.active_checkpoint() {
-                    match self.state.save_bilingual_edits_to_checkpoint(&mut cm) {
-                        Ok(()) => {
-                            self.state.bilingual_status_msg =
-                                Some("Perubahan disimpan ke checkpoint.".to_string());
-                        }
-                        Err(e) => {
-                            self.state.bilingual_status_msg = Some(format!("Gagal simpan: {e}"));
-                        }
-                    }
-                }
-            }
-        });
-
-        if let Some(msg) = &self.state.bilingual_status_msg {
-            ui.label(msg);
-        }
-        ui.separator();
-
-        let indices = self.state.filtered_bilingual_indices();
-        egui::ScrollArea::vertical()
-            .id_salt("bilingual_scroll")
-            .show(ui, |ui| {
-                egui::Grid::new("bilingual_grid")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.strong("ID");
-                        ui.strong("Teks Sumber");
-                        ui.strong("Terjemahan");
-                        ui.end_row();
-
-                        for idx in indices {
-                            if let Some(row) = self.state.bilingual_rows.get_mut(idx) {
-                                ui.label(&row.id);
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut row.source_text.as_str())
-                                        .desired_width(360.0)
-                                        .desired_rows(2),
-                                );
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut row.translated_text)
-                                        .desired_width(420.0)
-                                        .desired_rows(2),
-                                );
-                                ui.end_row();
-                            }
+                let mut next_idx = self.state.selected_bilingual_chapter;
+                egui::ComboBox::from_label("Bab")
+                    .selected_text(current_href)
+                    .show_ui(ui, |ui| {
+                        for (idx, ch) in self.state.chapters.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut next_idx,
+                                idx,
+                                format!("{}. {}", ch.index, ch.href),
+                            );
                         }
                     });
-            });
-    }
 
-    fn render_tab_glossary(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Istilah Sumber:");
-            ui.text_edit_singleline(&mut self.state.new_term_source);
-            ui.label("Terjemahan:");
-            ui.text_edit_singleline(&mut self.state.new_term_target);
-            if ui.button("Tambah / Update").clicked() {
-                let src = std::mem::take(&mut self.state.new_term_source);
-                let tgt = std::mem::take(&mut self.state.new_term_target);
-                self.state.add_glossary_term(src, tgt);
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Cari:");
-            ui.text_edit_singleline(&mut self.state.glossary_search);
-            if ui.button("Impor JSON...").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("JSON", &["json"])
-                    .pick_file()
+                if ui.add(theme.secondary_button("Muat Bab")).clicked()
+                    || next_idx != self.state.selected_bilingual_chapter
                 {
-                    match self.state.import_glossary_json(&path) {
-                        Ok(()) => {
-                            self.state.glossary_status_msg =
-                                Some(format!("Diimpor dari {}", path.display()));
-                        }
-                        Err(e) => {
-                            self.state.glossary_status_msg = Some(format!("Gagal impor: {e}"));
+                    if let Some(cm) = self.active_checkpoint() {
+                        if let Err(e) = self.state.load_bilingual_chapter(next_idx, &cm) {
+                            self.state.bilingual_status_msg = Some(format!("Error: {e}"));
                         }
                     }
                 }
-            }
-            if ui.button("Ekspor JSON...").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("JSON", &["json"])
-                    .set_file_name("glossary.json")
-                    .save_file()
+
+                ui.label("Cari:");
+                ui.text_edit_singleline(&mut self.state.bilingual_search);
+
+                if ui
+                    .add(theme.primary_button("Simpan Perubahan ke Cache"))
+                    .clicked()
                 {
-                    match self.state.export_glossary_json(&path) {
-                        Ok(()) => {
-                            self.state.glossary_status_msg =
-                                Some(format!("Diekspor ke {}", path.display()));
-                        }
-                        Err(e) => {
-                            self.state.glossary_status_msg = Some(format!("Gagal ekspor: {e}"));
-                        }
-                    }
-                }
-            }
-        });
-
-        if let Some(msg) = &self.state.glossary_status_msg {
-            ui.label(msg);
-        }
-
-        ui.label("Catatan Gaya & Terjemahan:");
-        ui.add(
-            egui::TextEdit::multiline(&mut self.state.glossary_notes)
-                .desired_width(f32::INFINITY)
-                .desired_rows(2),
-        );
-        ui.separator();
-
-        let indices = self.state.filtered_glossary_indices();
-        let mut to_remove = None;
-        egui::ScrollArea::vertical()
-            .id_salt("glossary_scroll")
-            .show(ui, |ui| {
-                egui::Grid::new("glossary_grid")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.strong("Sumber");
-                        ui.strong("Target");
-                        ui.strong("Aksi");
-                        ui.end_row();
-
-                        for idx in indices {
-                            if let Some(row) = self.state.glossary_rows.get_mut(idx) {
-                                ui.text_edit_singleline(&mut row.source);
-                                ui.text_edit_singleline(&mut row.target);
-                                if ui.button("Hapus").clicked() {
-                                    to_remove = Some(idx);
-                                }
-                                ui.end_row();
+                    if let Some(mut cm) = self.active_checkpoint() {
+                        match self.state.save_bilingual_edits_to_checkpoint(&mut cm) {
+                            Ok(()) => {
+                                self.state.bilingual_status_msg =
+                                    Some("Perubahan disimpan ke checkpoint.".to_string());
+                            }
+                            Err(e) => {
+                                self.state.bilingual_status_msg =
+                                    Some(format!("Gagal simpan: {e}"));
                             }
                         }
-                    });
-            });
-
-        if let Some(idx) = to_remove {
-            self.state.remove_glossary_term(idx);
-        }
-    }
-
-    fn render_tab_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            ui.label("Provider:");
-            ui.radio_value(&mut self.state.config.provider, Provider::Gemini, "Gemini");
-            ui.radio_value(&mut self.state.config.provider, Provider::Ollama, "Ollama");
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Model:");
-            ui.text_edit_singleline(&mut self.state.config.model);
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Ollama URL:");
-            ui.text_edit_singleline(&mut self.state.config.ollama_base_url);
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Batch Size:");
-            ui.add(egui::DragValue::new(&mut self.state.config.batch_size).range(1..=100));
-            ui.label("Timeout (s):");
-            ui.add(egui::DragValue::new(&mut self.state.config.request_timeout).range(5.0..=600.0));
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Strategi Rotasi Key:");
-            ui.radio_value(
-                &mut self.state.config.rotate_strategy,
-                RotateStrategy::RoundRobin,
-                "Round Robin",
-            );
-            ui.radio_value(
-                &mut self.state.config.rotate_strategy,
-                RotateStrategy::FallbackOnLimit,
-                "Fallback On Limit",
-            );
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Saat Bab Gagal:");
-            ui.radio_value(
-                &mut self.state.config.on_chapter_failure,
-                OnChapterFailure::Stop,
-                "Stop",
-            );
-            ui.radio_value(
-                &mut self.state.config.on_chapter_failure,
-                OnChapterFailure::Retry,
-                "Retry",
-            );
-            ui.radio_value(
-                &mut self.state.config.on_chapter_failure,
-                OnChapterFailure::Skip,
-                "Skip",
-            );
-        });
-
-        ui.separator();
-        ui.strong("Gemini API Keys");
-        ui.horizontal(|ui| {
-            ui.text_edit_singleline(&mut self.state.new_api_key_input);
-            if ui.button("Tambah Key").clicked() {
-                let k = std::mem::take(&mut self.state.new_api_key_input);
-                self.state.add_api_key(k);
-            }
-        });
-
-        let mut remove_key_idx = None;
-        for (idx, k) in self.state.config.api_keys.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(format!("{}. {}", idx + 1, mask_key(k)));
-                if ui.button("Hapus").clicked() {
-                    remove_key_idx = Some(idx);
-                }
-            });
-        }
-        if let Some(idx) = remove_key_idx {
-            self.state.remove_api_key(idx);
-        }
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("Test Koneksi").clicked() {
-                self.test_provider_connection(ctx);
-            }
-            if ui.button("Simpan config.json").clicked() {
-                match self.state.config.save(None) {
-                    Ok(()) => {
-                        self.state.connection_status =
-                            Some("Konfigurasi tersimpan ke config.json".to_string());
-                    }
-                    Err(e) => {
-                        self.state.connection_status = Some(format!("Gagal simpan: {e}"));
                     }
                 }
-            }
-        });
+            });
 
-        if let Some(status) = &self.state.connection_status {
-            ui.label(status);
-        }
-    }
+            if let Some(msg) = &self.state.bilingual_status_msg {
+                ui.add_space(4.0);
+                theme.pill(ui, msg, theme.accent_blue);
+            }
 
-    fn render_tab_validator(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if ui.button("Pilih File EPUB...").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("EPUB", &["epub"])
-                    .pick_file()
-                {
-                    self.state.validator_epub_path = Some(path);
-                }
-            }
-            if let Some(p) = &self.state.validator_epub_path {
-                ui.label(p.display().to_string());
-            }
-            if ui.button("Jalankan Validasi").clicked() {
-                self.state.run_validation(true);
-            }
-        });
-
-        ui.separator();
-        if let Some(report) = &self.state.validation_report {
-            let status_text = if report.is_valid {
-                "PASS (VALID EPUB)"
-            } else {
-                "FAIL (INVALID EPUB)"
-            };
-            ui.heading(status_text);
+            ui.add_space(8.0);
+            let indices = self.state.filtered_bilingual_indices();
             egui::ScrollArea::vertical()
-                .id_salt("validator_scroll")
+                .id_salt("bilingual_scroll")
+                .max_height(460.0)
                 .show(ui, |ui| {
-                    ui.monospace(report.format_summary());
+                    for idx in indices {
+                        if let Some(row) = self.state.bilingual_rows.get_mut(idx) {
+                            theme.card_frame(false).show(ui, |ui| {
+                                theme.pill(ui, &row.id, theme.accent_blue);
+                                ui.add_space(4.0);
+                                ui.columns(2, |cols| {
+                                    cols[0].label(
+                                        egui::RichText::new("Teks Sumber")
+                                            .size(12.0)
+                                            .color(theme.text_muted),
+                                    );
+                                    cols[0].add(
+                                        egui::TextEdit::multiline(&mut row.source_text.as_str())
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(2),
+                                    );
+                                    cols[1].label(
+                                        egui::RichText::new("Terjemahan / Output")
+                                            .size(12.0)
+                                            .color(theme.text_muted),
+                                    );
+                                    cols[1].add(
+                                        egui::TextEdit::multiline(&mut row.translated_text)
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(2),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
+                        }
+                    }
                 });
-        } else {
-            ui.label("Pilih file EPUB lalu klik 'Jalankan Validasi'.");
-        }
+        });
+    }
+
+    fn render_tab_glossary(&mut self, ui: &mut egui::Ui, theme: &TrelloTheme) {
+        theme.column_frame().show(ui, |ui| {
+            theme.card_frame(false).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Istilah Sumber:");
+                    ui.text_edit_singleline(&mut self.state.new_term_source);
+                    ui.label("Terjemahan:");
+                    ui.text_edit_singleline(&mut self.state.new_term_target);
+                    if ui.add(theme.primary_button("Tambah / Update")).clicked() {
+                        let src = std::mem::take(&mut self.state.new_term_source);
+                        let tgt = std::mem::take(&mut self.state.new_term_target);
+                        self.state.add_glossary_term(src, tgt);
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Cari:");
+                    ui.text_edit_singleline(&mut self.state.glossary_search);
+                    if ui.add(theme.secondary_button("Impor JSON...")).clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("JSON", &["json"])
+                            .pick_file()
+                        {
+                            match self.state.import_glossary_json(&path) {
+                                Ok(()) => {
+                                    self.state.glossary_status_msg =
+                                        Some(format!("Diimpor dari {}", path.display()));
+                                }
+                                Err(e) => {
+                                    self.state.glossary_status_msg =
+                                        Some(format!("Gagal impor: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    if ui.add(theme.secondary_button("Ekspor JSON...")).clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("JSON", &["json"])
+                            .set_file_name("glossary.json")
+                            .save_file()
+                        {
+                            match self.state.export_glossary_json(&path) {
+                                Ok(()) => {
+                                    self.state.glossary_status_msg =
+                                        Some(format!("Diekspor ke {}", path.display()));
+                                }
+                                Err(e) => {
+                                    self.state.glossary_status_msg =
+                                        Some(format!("Gagal ekspor: {e}"));
+                                }
+                            }
+                        }
+                    }
+                });
+
+                if let Some(msg) = &self.state.glossary_status_msg {
+                    ui.add_space(4.0);
+                    theme.pill(ui, msg, theme.label_green);
+                }
+
+                ui.add_space(6.0);
+                ui.label("Catatan Gaya & Terjemahan:");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.state.glossary_notes)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(2),
+                );
+            });
+
+            ui.add_space(8.0);
+            let indices = self.state.filtered_glossary_indices();
+            let mut to_remove = None;
+            egui::ScrollArea::vertical()
+                .id_salt("glossary_scroll")
+                .max_height(360.0)
+                .show(ui, |ui| {
+                    for idx in indices {
+                        if let Some(row) = self.state.glossary_rows.get_mut(idx) {
+                            theme.card_frame(false).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.text_edit_singleline(&mut row.source);
+                                    ui.label("->");
+                                    ui.text_edit_singleline(&mut row.target);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.add(theme.danger_button("Hapus")).clicked() {
+                                                to_remove = Some(idx);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                    }
+                });
+
+            if let Some(idx) = to_remove {
+                self.state.remove_glossary_term(idx);
+            }
+        });
+    }
+
+    fn render_tab_settings(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        theme: &TrelloTheme,
+    ) {
+        ui.columns(2, |cols| {
+            cols[0].vertical(|ui| {
+                theme.column_frame().show(ui, |ui| {
+                    ui.label(egui::RichText::new("Provider & Bahasa").size(15.0).strong());
+                    ui.add_space(4.0);
+                    theme.card_frame(false).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Provider:");
+                            ui.radio_value(&mut self.state.config.provider, Provider::Gemini, "Gemini");
+                            ui.radio_value(&mut self.state.config.provider, Provider::Ollama, "Ollama");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Model:");
+                            ui.text_edit_singleline(&mut self.state.config.model);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Ollama URL:");
+                            ui.text_edit_singleline(&mut self.state.config.ollama_base_url);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Bahasa Sumber:");
+                            ui.text_edit_singleline(&mut self.state.config.source_lang);
+                            ui.label("Bahasa Target:");
+                            ui.text_edit_singleline(&mut self.state.config.target_lang);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Batch Size:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.state.config.batch_size)
+                                    .range(1..=100),
+                            );
+                            ui.label("Timeout (s):");
+                            ui.add(
+                                egui::DragValue::new(&mut self.state.config.request_timeout)
+                                    .range(5.0..=600.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Rotasi Key:");
+                            ui.radio_value(
+                                &mut self.state.config.rotate_strategy,
+                                RotateStrategy::RoundRobin,
+                                "Round Robin",
+                            );
+                            ui.radio_value(
+                                &mut self.state.config.rotate_strategy,
+                                RotateStrategy::FallbackOnLimit,
+                                "Fallback On Limit",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Saat Bab Gagal:");
+                            ui.radio_value(
+                                &mut self.state.config.on_chapter_failure,
+                                OnChapterFailure::Stop,
+                                "Stop",
+                            );
+                            ui.radio_value(
+                                &mut self.state.config.on_chapter_failure,
+                                OnChapterFailure::Retry,
+                                "Retry",
+                            );
+                            ui.radio_value(
+                                &mut self.state.config.on_chapter_failure,
+                                OnChapterFailure::Skip,
+                                "Skip",
+                            );
+                        });
+                    });
+                });
+            });
+
+            cols[1].vertical(|ui| {
+                theme.column_frame().show(ui, |ui| {
+                    ui.label(egui::RichText::new("Gemini API Keys").size(15.0).strong());
+                    ui.add_space(4.0);
+                    theme.card_frame(false).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut self.state.new_api_key_input);
+                            if ui.add(theme.primary_button("Tambah Key")).clicked() {
+                                let k = std::mem::take(&mut self.state.new_api_key_input);
+                                self.state.add_api_key(k);
+                            }
+                        });
+
+                        let mut remove_key_idx = None;
+                        for (idx, k) in self.state.config.api_keys.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}. {}", idx + 1, mask_key(k)));
+                                if ui.add(theme.danger_button("Hapus")).clicked() {
+                                    remove_key_idx = Some(idx);
+                                }
+                            });
+                        }
+                        if let Some(idx) = remove_key_idx {
+                            self.state.remove_api_key(idx);
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(theme.secondary_button("Test Koneksi")).clicked() {
+                                self.test_provider_connection(ctx);
+                            }
+                            if ui.add(theme.primary_button("Simpan config.json")).clicked() {
+                                match self.state.config.save(None) {
+                                    Ok(()) => {
+                                        self.state.connection_status = Some(
+                                            "Konfigurasi tersimpan ke config.json".to_string(),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        self.state.connection_status =
+                                            Some(format!("Gagal simpan: {e}"));
+                                    }
+                                }
+                            }
+                        });
+
+                        if let Some(status) = &self.state.connection_status {
+                            ui.add_space(6.0);
+                            theme.pill(ui, status, theme.accent_blue);
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn render_tab_validator(&mut self, ui: &mut egui::Ui, theme: &TrelloTheme) {
+        theme.column_frame().show(ui, |ui| {
+            theme.card_frame(false).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(theme.secondary_button("Pilih File EPUB...")).clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("EPUB", &["epub"])
+                            .pick_file()
+                        {
+                            self.state.validator_epub_path = Some(path);
+                        }
+                    }
+                    if let Some(p) = &self.state.validator_epub_path {
+                        ui.label(p.display().to_string());
+                    }
+                    if ui.add(theme.primary_button("Jalankan Validasi")).clicked() {
+                        self.state.run_validation(true);
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            theme.card_frame(false).show(ui, |ui| {
+                if let Some(report) = &self.state.validation_report {
+                    let (status_text, color) = if report.is_valid {
+                        ("PASS (VALID EPUB)", theme.label_green)
+                    } else {
+                        ("FAIL (INVALID EPUB)", theme.label_red)
+                    };
+                    theme.pill(ui, status_text, color);
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("validator_scroll")
+                        .max_height(380.0)
+                        .show(ui, |ui| {
+                            ui.monospace(report.format_summary());
+                        });
+                } else {
+                    ui.label("Pilih file EPUB lalu klik 'Jalankan Validasi'.");
+                }
+            });
+        });
     }
 }

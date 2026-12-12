@@ -4,9 +4,9 @@ use std::sync::Mutex;
 
 use clap::Parser;
 use epub_core::{
-    create_translator, Config, ConfigOverrides, EPUBValidator, Glossary, OnChapterFailure,
-    Provider, RotateStrategy, TranslateOptions, TranslationCallback, TranslationEvent,
-    TranslationRunner,
+    create_translator, BilingualOrder, Config, ConfigOverrides, EPUBValidator, Glossary,
+    OnChapterFailure, OutputMode, ProficiencyLevel, Provider, RotateStrategy, SegmentGranularity,
+    TranslateOptions, TranslationCallback, TranslationEvent, TranslationRunner,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use tracing_subscriber::EnvFilter;
@@ -120,6 +120,22 @@ struct Cli {
     /// Tampilkan log debug detail
     #[arg(short, long)]
     verbose: bool,
+
+    /// Mode output EPUB: 'full', 'bilingual', atau 'learning'
+    #[arg(long)]
+    mode: Option<String>,
+
+    /// Urutan mode bilingual: 'original_first' atau 'translation_first'
+    #[arg(long)]
+    bilingual_order: Option<String>,
+
+    /// Granularitas bilingual/penjelasan: 'paragraph' atau 'sentence'
+    #[arg(long)]
+    granularity: Option<String>,
+
+    /// Tingkat kemahiran untuk mode belajar bahasa: 'beginner', 'intermediate', atau 'advanced'
+    #[arg(long)]
+    proficiency: Option<String>,
 }
 
 struct CliProgressCallback {
@@ -252,6 +268,19 @@ async fn main() -> ExitCode {
         .on_chapter_failure
         .as_deref()
         .and_then(|s| s.parse::<OnChapterFailure>().ok());
+    let output_mode = cli.mode.as_deref().and_then(|s| s.parse::<OutputMode>().ok());
+    let bilingual_order = cli
+        .bilingual_order
+        .as_deref()
+        .and_then(|s| s.parse::<BilingualOrder>().ok());
+    let granularity = cli
+        .granularity
+        .as_deref()
+        .and_then(|s| s.parse::<SegmentGranularity>().ok());
+    let proficiency_level = cli
+        .proficiency
+        .as_deref()
+        .and_then(|s| s.parse::<ProficiencyLevel>().ok());
 
     let overrides = ConfigOverrides {
         provider,
@@ -273,6 +302,10 @@ async fn main() -> ExitCode {
         translate_metadata: Some(cli.translate_metadata),
         dry_run: Some(cli.dry_run),
         verbose: Some(cli.verbose),
+        output_mode,
+        bilingual_order,
+        granularity,
+        proficiency_level,
         ..Default::default()
     };
 

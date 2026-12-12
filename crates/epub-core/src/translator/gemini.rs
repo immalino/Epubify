@@ -12,7 +12,8 @@ use crate::translator::key_manager::{
     extract_gemini_quota_details, GeminiQuotaDetails, KeyManager,
 };
 use crate::translator::{
-    strip_json_code_fences, SegmentInput, TranslationBatchResponse, Translator,
+    build_mode_instructions, parse_translation_response, requires_structured_output,
+    strip_json_code_fences, SegmentInput, Translator,
 };
 
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -67,6 +68,13 @@ impl GeminiTranslator {
             format!("\n{}\n", glossary_part.trim())
         };
 
+        let mode_section = build_mode_instructions(&self.config);
+        let output_format = if requires_structured_output(&self.config) {
+            "## FORMAT OUTPUT\n- Ikuti format JSON terstruktur sesuai instruksi mode di atas.\n- Setiap \"id\" dari input harus muncul tepat satu kali dengan \"items\" tidak kosong."
+        } else {
+            "## FORMAT OUTPUT\n- Kembalikan HANYA JSON valid berbentuk {{\"translations\": [{{\"id\": \"...\", \"text\": \"...\"}}]}}.\n- Setiap \"id\" dari input harus muncul tepat satu kali dan tidak boleh kosong."
+        };
+
         format!(
             r#"Anda adalah penerjemah sastra profesional yang berpengalaman menerjemahkan novel dan fiksi dari {src} ke {tgt} untuk penerbit besar. Hasil kerja Anda harus terbaca seperti novel yang memang ditulis dalam {tgt}, bukan seperti hasil terjemahan.
 
@@ -82,10 +90,8 @@ Anda akan menerima daftar segmen dalam format JSON. Setiap segmen memiliki "id" 
 ## PRESERVASI TAG DAN ENTITAS HTML
 - Pertahankan semua tag inline (<em>, <i>, <strong>, <b>, <span>, <a>, <br/>, <sup>) dengan jumlah, jenis, dan atribut yang sama persis.
 - Pertahankan entitas HTML (&amp;, &nbsp;, &mdash;, dll.) apa adanya.
-{glossary_section}
-## FORMAT OUTPUT
-- Kembalikan HANYA JSON valid berbentuk {{"translations": [{{"id": "...", "text": "..."}}]}}.
-- Setiap "id" dari input harus muncul tepat satu kali dan tidak boleh kosong."#,
+{glossary_section}{mode_section}
+{output_format}"#,
             src = self.config.source_lang,
             tgt = self.config.target_lang,
         )
@@ -103,6 +109,55 @@ Anda akan menerima daftar segmen dalam format JSON. Setiap segmen memiliki "id" 
             serde_json::to_string_pretty(segments).unwrap_or_else(|_| "[]".to_string());
         user_prompt.push_str(&payload_json);
 
+        let response_schema = if requires_structured_output(&self.config) {
+            json!({
+                "type": "OBJECT",
+                "properties": {
+                    "translations": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "id": { "type": "STRING" },
+                                "items": {
+                                    "type": "ARRAY",
+                                    "items": {
+                                        "type": "OBJECT",
+                                        "properties": {
+                                            "orig": { "type": "STRING" },
+                                            "trans": { "type": "STRING" },
+                                            "note": { "type": "STRING" }
+                                        },
+                                        "required": ["orig", "trans"]
+                                    }
+                                }
+                            },
+                            "required": ["id", "items"]
+                        }
+                    }
+                },
+                "required": ["translations"]
+            })
+        } else {
+            json!({
+                "type": "OBJECT",
+                "properties": {
+                    "translations": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "id": { "type": "STRING" },
+                                "text": { "type": "STRING" }
+                            },
+                            "required": ["id", "text"]
+                        }
+                    }
+                },
+                "required": ["translations"]
+            })
+        };
+
         json!({
             "system_instruction": {
                 "parts": [{ "text": self.build_system_instruction() }]
@@ -114,23 +169,7 @@ Anda akan menerima daftar segmen dalam format JSON. Setiap segmen memiliki "id" 
             "generationConfig": {
                 "temperature": 0.3,
                 "responseMimeType": "application/json",
-                "responseSchema": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "translations": {
-                            "type": "ARRAY",
-                            "items": {
-                                "type": "OBJECT",
-                                "properties": {
-                                    "id": { "type": "STRING" },
-                                    "text": { "type": "STRING" }
-                                },
-                                "required": ["id", "text"]
-                            }
-                        }
-                    },
-                    "required": ["translations"]
-                }
+                "responseSchema": response_schema
             },
             "safetySettings": [
                 { "category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE" },
@@ -196,17 +235,10 @@ Anda akan menerima daftar segmen dalam format JSON. Setiap segmen memiliki "id" 
         })?;
 
         let clean = strip_json_code_fences(&raw_text);
-        let parsed: TranslationBatchResponse = serde_json::from_str(clean).map_err(|e| {
-            GeminiCallError::Transient(format!("Failed to parse Gemini translation JSON: {e}"))
-        })?;
-
-        let mut result_map = HashMap::new();
-        for item in parsed.translations {
-            let text_val = item.text.trim();
-            if expected_ids.contains(&item.id) && !text_val.is_empty() {
-                result_map.insert(item.id, text_val.to_string());
-            }
-        }
+        let result_map =
+            parse_translation_response(clean, &self.config, expected_ids).map_err(|e| {
+                GeminiCallError::Transient(format!("Failed to parse Gemini translation JSON: {e}"))
+            })?;
 
         let missing: Vec<String> = expected_ids
             .iter()

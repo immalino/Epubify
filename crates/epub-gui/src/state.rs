@@ -4,9 +4,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use epub_core::{
-    compute_batch_source_hash, create_batches, BatchStatus, CheckpointManager, Config, EPUBParser,
-    EPUBValidator, EpubInspection, Glossary, Result, TranslationEvent, ValidationReport,
-    XHTMLTextMapper,
+    compute_batch_source_hash_for_config, create_batches, BatchStatus, CheckpointManager, Config,
+    EPUBParser, EPUBValidator, EpubInspection, Glossary, Result, TranslationEvent,
+    ValidationReport, XHTMLTextMapper,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -341,7 +341,7 @@ impl AppState {
         let mut rows = Vec::with_capacity(segments.len());
         for (b_idx, batch) in batches.iter().enumerate() {
             let batch_id = format!("b{:04}", b_idx + 1);
-            let source_hash = compute_batch_source_hash(batch);
+            let source_hash = compute_batch_source_hash_for_config(batch, &self.config);
             let cached = checkpoint.get_batch_translations(&ch.href, &batch_id);
             for seg in batch {
                 let translated = cached
