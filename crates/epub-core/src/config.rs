@@ -416,7 +416,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             provider: Provider::Gemini,
-            model: "gemini-2.5-flash".to_string(),
+            model: "gemini-3.5-flash-lite".to_string(),
             batch_size: 20,
             max_batch_chars: 3500,
             source_lang: "en".to_string(),
@@ -487,7 +487,7 @@ impl Config {
         };
         match provider {
             Provider::Gemini => {
-                cfg.model = "gemini-2.5-flash".to_string();
+                cfg.model = "gemini-3.5-flash-lite".to_string();
                 cfg.batch_size = 20;
                 cfg.request_timeout = 60.0;
             }
@@ -719,7 +719,7 @@ mod tests {
     fn test_config_defaults_per_provider() {
         let gemini = Config::default_for_provider(Provider::Gemini);
         assert_eq!(gemini.provider, Provider::Gemini);
-        assert_eq!(gemini.model, "gemini-2.5-flash");
+        assert_eq!(gemini.model, "gemini-3.5-flash-lite");
         assert_eq!(gemini.batch_size, 20);
         assert_eq!(gemini.request_timeout, 60.0);
 

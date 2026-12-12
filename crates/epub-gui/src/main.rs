@@ -999,11 +999,51 @@ impl EpubifyApp {
                     ui.label(egui::RichText::new("Gemini API Keys").size(15.0).strong());
                     ui.add_space(4.0);
                     theme.card_frame(false).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut self.state.new_api_key_input);
-                            if ui.add(theme.primary_button("Tambah Key")).clicked() {
-                                let k = std::mem::take(&mut self.state.new_api_key_input);
-                                self.state.add_api_key(k);
+                        ui.label(
+                            egui::RichText::new(
+                                "Tempel 1 atau banyak API key (pisahkan dengan baris baru, koma, atau spasi):",
+                            )
+                            .size(12.0)
+                            .color(theme.text_muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.state.new_api_key_input)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(3),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add(theme.primary_button("Tambah Key (Bulk)")).clicked() {
+                                let raw = std::mem::take(&mut self.state.new_api_key_input);
+                                let added = self.state.add_api_key(raw);
+                                self.state.connection_status = Some(format!(
+                                    "{added} API key baru ditambahkan (total: {}).",
+                                    self.state.config.api_keys.len()
+                                ));
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.state.config.api_keys.is_empty(),
+                                    theme.secondary_button("Copy Semua Key"),
+                                )
+                                .clicked()
+                            {
+                                ctx.copy_text(self.state.export_api_keys_bulk());
+                                self.state.connection_status = Some(format!(
+                                    "{} API key disalin ke clipboard.",
+                                    self.state.config.api_keys.len()
+                                ));
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.state.config.api_keys.is_empty(),
+                                    theme.danger_button("Hapus Semua"),
+                                )
+                                .clicked()
+                            {
+                                self.state.clear_api_keys();
+                                self.state.connection_status =
+                                    Some("Semua API key dihapus.".to_string());
                             }
                         });
 

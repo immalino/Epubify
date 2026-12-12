@@ -482,11 +482,24 @@ impl AppState {
 
     // --- Tab 4: Settings ---
 
-    pub fn add_api_key(&mut self, key: String) {
-        let clean = key.trim().to_string();
-        if !clean.is_empty() && !self.config.api_keys.contains(&clean) {
-            self.config.api_keys.push(clean);
+    pub fn add_api_key(&mut self, key: String) -> usize {
+        let mut added = 0usize;
+        for token in key.replace([',', ';'], " ").split_whitespace() {
+            let clean = token.trim().to_string();
+            if !clean.is_empty() && !self.config.api_keys.contains(&clean) {
+                self.config.api_keys.push(clean);
+                added += 1;
+            }
         }
+        added
+    }
+
+    pub fn export_api_keys_bulk(&self) -> String {
+        self.config.api_keys.join("\n")
+    }
+
+    pub fn clear_api_keys(&mut self) {
+        self.config.api_keys.clear();
     }
 
     pub fn remove_api_key(&mut self, idx: usize) {
