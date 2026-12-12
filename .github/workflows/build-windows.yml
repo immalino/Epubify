@@ -1,0 +1,62 @@
+name: Build Windows
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  build-windows:
+    name: Build Windows 11 (x86_64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace --target ${{ env.TARGET }}
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --target ${{ env.TARGET }}
+
+      - name: Package Windows binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item "target/${{ env.TARGET }}/release/epub-cli.exe" dist/
+          Copy-Item "target/${{ env.TARGET }}/release/epub-gui.exe" dist/
+          Copy-Item "target/${{ env.TARGET }}/release/epub-web.exe" dist/
+          Compress-Archive -Path dist/* -DestinationPath Epubify-windows-x86_64.zip -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Epubify-windows-x86_64
+          path: Epubify-windows-x86_64.zip
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Epubify-windows-x86_64.zip

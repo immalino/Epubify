@@ -1,0 +1,7 @@
+/target/
+.env
+config.json
+.epub_translate_cache/
+output/
+*.tmp
+*.tmp.epub

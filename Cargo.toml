@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = ["crates/epub-core", "crates/epub-cli", "crates/epub-gui", "crates/epub-web"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dotenvy = "0.15"
+dirs = "6"
+sha2 = "0.10"
+hex = "0.4"
+tempfile = "3"
+zip = "2"
+roxmltree = "0.20"
+quick-xml = "0.37"
+regex = "1"
+scraper = "0.22"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+async-trait = "0.1"
+wiremock = "0.6"
+clap = { version = "4", features = ["derive"] }
+indicatif = "0.17"
+eframe = "0.30"
+egui = "0.30"
+egui_extras = { version = "0.30", features = ["all_loaders"] }
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+axum = { version = "0.7", features = ["multipart"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower = "0.5"
+http-body-util = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

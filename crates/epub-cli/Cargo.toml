@@ -1,0 +1,12 @@
+[package]
+name = "epub-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clap.workspace = true
+epub-core = { path = "../epub-core" }
+indicatif.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
