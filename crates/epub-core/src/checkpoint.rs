@@ -275,6 +275,11 @@ impl CheckpointManager {
         }
     }
 
+    /// Read-only access to all recorded chapters and their batches.
+    pub fn chapters(&self) -> &HashMap<String, ChapterRecord> {
+        &self.chapters
+    }
+
     /// Record successful translation of a batch and persist to disk.
     pub fn record_batch_success(
         &mut self,

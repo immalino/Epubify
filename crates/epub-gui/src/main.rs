@@ -915,6 +915,34 @@ impl EpubifyApp {
                             }
                         }
                     }
+                    if ui
+                        .add_enabled(
+                            self.state.epub_path.is_some(),
+                            theme.primary_button("Ekspor Kosakata (CSV)..."),
+                        )
+                        .clicked()
+                    {
+                        if let Some(cm) = self.active_checkpoint() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("CSV", &["csv"])
+                                .set_file_name("vocabulary.csv")
+                                .save_file()
+                            {
+                                match AppState::export_vocabulary_csv(&path, &cm) {
+                                    Ok(count) => {
+                                        self.state.glossary_status_msg = Some(format!(
+                                            "{count} kosakata/idiom/phrasal verb diekspor ke {}",
+                                            path.display()
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.state.glossary_status_msg =
+                                            Some(format!("Gagal ekspor kosakata: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 });
 
                 if let Some(msg) = &self.state.glossary_status_msg {

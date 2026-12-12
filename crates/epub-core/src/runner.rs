@@ -9,8 +9,10 @@ use crate::config::{Config, OnChapterFailure, Provider};
 use crate::epub::{parse_chapter_filter, EPUBBuilder, EPUBParser};
 use crate::error::{EpubError, Result};
 use crate::glossary::Glossary;
-use crate::text_mapper::{TranslatableSegment, XHTMLTextMapper};
-use crate::translator::{create_batches, extract_context_preview, SegmentInput, Translator};
+use crate::text_mapper::{validate_inline_markup, TranslatableSegment, XHTMLTextMapper};
+use crate::translator::{
+    create_batches, extract_context_preview, parse_structured_payload, SegmentInput, Translator,
+};
 use crate::validator::{EPUBValidator, ValidationReport};
 
 /// Real-time events emitted during translation.
@@ -407,8 +409,34 @@ impl TranslationRunner {
                         .await;
                 }
 
+                if let Ok(ref first_map) = res {
+                    let (has_altered_links, _) = find_batch_markup_warnings(batch, first_map);
+                    if has_altered_links {
+                        callback.on_event(TranslationEvent::Log {
+                            level: "WARN".to_string(),
+                            message: format!(
+                                "Chapter {href} {batch_id}: <a href> link attribute altered; retrying batch once."
+                            ),
+                        });
+                        if let Ok(retry_map) = translator
+                            .translate_batch(&inputs, prev_context.as_deref())
+                            .await
+                        {
+                            res = Ok(retry_map);
+                        }
+                    }
+                }
+
                 match res {
                     Ok(translated_map) => {
+                        let (_, markup_warnings) =
+                            find_batch_markup_warnings(batch, &translated_map);
+                        for warn_msg in markup_warnings {
+                            callback.on_event(TranslationEvent::Log {
+                                level: "WARN".to_string(),
+                                message: format!("Chapter {href} {batch_id}: {warn_msg}"),
+                            });
+                        }
                         let count = translated_map.len();
                         prev_context = batch
                             .last()
@@ -578,4 +606,45 @@ pub fn compute_batch_source_hash_for_config(
         joined.push('\n');
     }
     compute_content_hash(joined.as_bytes())
+}
+
+fn find_batch_markup_warnings(
+    batch: &[TranslatableSegment],
+    translated_map: &HashMap<String, String>,
+) -> (bool, Vec<String>) {
+    let mut has_altered_links = false;
+    let mut warnings = Vec::new();
+
+    for seg in batch {
+        let Some(raw) = translated_map.get(&seg.id) else {
+            continue;
+        };
+        let trans_html = if let Some(payload) = parse_structured_payload(raw) {
+            payload
+                .items
+                .iter()
+                .map(|u| u.trans.trim())
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            raw.clone()
+        };
+
+        let check = validate_inline_markup(&seg.inner_html, &trans_html);
+        if !check.is_valid {
+            if !check.altered_links.is_empty() {
+                has_altered_links = true;
+            }
+            let mut details = Vec::new();
+            if !check.missing_tags.is_empty() {
+                details.push(format!("missing tags: {}", check.missing_tags.join(", ")));
+            }
+            if !check.altered_links.is_empty() {
+                details.push(format!("altered links: {}", check.altered_links.join(", ")));
+            }
+            warnings.push(format!("segment {} ({})", seg.id, details.join("; ")));
+        }
+    }
+
+    (has_altered_links, warnings)
 }

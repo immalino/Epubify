@@ -1,12 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use epub_core::{
-    compute_batch_source_hash_for_config, create_batches, BatchStatus, CheckpointManager, Config,
-    EPUBParser, EPUBValidator, EpubInspection, Glossary, Result, TranslationEvent,
-    ValidationReport, XHTMLTextMapper,
+    compute_batch_source_hash_for_config, create_batches, parse_structured_payload, BatchStatus,
+    CheckpointManager, Config, EPUBParser, EPUBValidator, EpubInspection, Glossary, LearningNote,
+    NoteCategory, Result, TranslationEvent, ValidationReport, XHTMLTextMapper,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -480,6 +480,69 @@ impl AppState {
         Ok(())
     }
 
+    /// Extract deduplicated vocabulary, phrasal verb, and idiom notes from a checkpoint.
+    pub fn extract_vocabulary_notes(checkpoint: &CheckpointManager) -> Vec<LearningNote> {
+        let mut seen = HashSet::new();
+        let mut notes = Vec::new();
+        let mut hrefs: Vec<&String> = checkpoint.chapters().keys().collect();
+        hrefs.sort();
+
+        for href in hrefs {
+            let ch = &checkpoint.chapters()[href];
+            let mut batch_ids: Vec<&String> = ch.batches.keys().collect();
+            batch_ids.sort();
+            for bid in batch_ids {
+                let batch = &ch.batches[bid];
+                if batch.status != BatchStatus::Completed {
+                    continue;
+                }
+                let mut seg_ids: Vec<&String> = batch.translated_texts.keys().collect();
+                seg_ids.sort();
+                for sid in seg_ids {
+                    if let Some(payload) = parse_structured_payload(&batch.translated_texts[sid]) {
+                        for item in payload.items {
+                            for note in item.notes {
+                                if !matches!(
+                                    note.category,
+                                    NoteCategory::Vocabulary
+                                        | NoteCategory::PhrasalVerb
+                                        | NoteCategory::Idiom
+                                ) {
+                                    continue;
+                                }
+                                let key = note.expression.trim().to_ascii_lowercase();
+                                if !key.is_empty() && seen.insert(key) {
+                                    notes.push(note);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        notes
+    }
+
+    /// Export extracted vocabulary/phrasal-verb/idiom notes to a CSV file.
+    pub fn export_vocabulary_csv(path: &Path, checkpoint: &CheckpointManager) -> Result<usize> {
+        let notes = Self::extract_vocabulary_notes(checkpoint);
+        let mut csv = String::from("Category,Expression,Explanation,Example,ExampleTranslation\n");
+        for n in &notes {
+            let row = [
+                csv_escape(n.category.label()),
+                csv_escape(n.expression.trim()),
+                csv_escape(n.explanation.trim()),
+                csv_escape(n.example.as_deref().unwrap_or("").trim()),
+                csv_escape(n.example_translation.as_deref().unwrap_or("").trim()),
+            ]
+            .join(",");
+            csv.push_str(&row);
+            csv.push('\n');
+        }
+        std::fs::write(path, csv)?;
+        Ok(notes.len())
+    }
+
     // --- Tab 4: Settings ---
 
     pub fn add_api_key(&mut self, key: String) -> usize {
@@ -514,6 +577,14 @@ impl AppState {
         if let Some(path) = &self.validator_epub_path {
             self.validation_report = Some(EPUBValidator::new(path).validate(run_calibre));
         }
+    }
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
     }
 }
 
@@ -621,5 +692,67 @@ mod tests {
             cached.get(&state.bilingual_rows[0].id).map(String::as_str),
             Some(state.bilingual_rows[0].translated_text.as_str())
         );
+    }
+
+    #[test]
+    fn test_gui_vocabulary_export_filters_and_dedups() {
+        use epub_core::{
+            encode_structured_payload, StructuredSegmentPayload, StructuredUnit,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cm = CheckpointManager::new("epub_vocab", "gemini-3.5-flash-lite", "none", Some(tmp.path()));
+        cm.register_chapter("ch1.xhtml", "ch1", 1).expect("reg");
+
+        let payload = encode_structured_payload(&StructuredSegmentPayload {
+            items: vec![StructuredUnit {
+                orig: "He gave up by dint of trying.".into(),
+                trans: "Dia menyerah karena terus mencoba.".into(),
+                notes: vec![
+                    LearningNote {
+                        category: NoteCategory::PhrasalVerb,
+                        expression: "give up".into(),
+                        explanation: "Berhenti melakukan sesuatu.".into(),
+                        example: Some("Never give up.".into()),
+                        example_translation: Some("Jangan pernah menyerah.".into()),
+                    },
+                    LearningNote {
+                        category: NoteCategory::Grammar,
+                        expression: "Past Simple".into(),
+                        explanation: "Bentuk lampau.".into(),
+                        example: None,
+                        example_translation: None,
+                    },
+                    LearningNote {
+                        category: NoteCategory::Idiom,
+                        expression: "by dint of".into(),
+                        explanation: "Melalui atau berkat sesuatu.".into(),
+                        example: None,
+                        example_translation: None,
+                    },
+                    LearningNote {
+                        category: NoteCategory::Vocabulary,
+                        expression: "Give Up".into(), // duplicate case-insensitive
+                        explanation: "Duplikat.".into(),
+                        example: None,
+                        example_translation: None,
+                    },
+                ],
+                note: None,
+            }],
+        });
+
+        let mut map = HashMap::new();
+        map.insert("s0001".to_string(), payload);
+        cm.record_batch_success("ch1.xhtml", "b0001", vec!["s0001".into()], "h1", map)
+            .expect("record");
+
+        let csv_path = tmp.path().join("vocab.csv");
+        let count = AppState::export_vocabulary_csv(&csv_path, &cm).expect("export csv");
+        assert_eq!(count, 2);
+        let csv_content = std::fs::read_to_string(&csv_path).expect("read csv");
+        assert!(csv_content.contains("Phrasal Verb,give up,Berhenti melakukan sesuatu."));
+        assert!(csv_content.contains("Idiom,by dint of,Melalui atau berkat sesuatu."));
+        assert!(!csv_content.contains("Past Simple"));
     }
 }

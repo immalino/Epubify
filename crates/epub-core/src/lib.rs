@@ -30,8 +30,9 @@ pub use text_mapper::{
     SKIP_TAGS,
 };
 pub use translator::{
-    create_batches, create_translator, parse_structured_payload, GeminiTranslator, KeyManager,
-    LearningNote, NoteCategory, OllamaTranslator, SegmentInput, SegmentTranslation,
-    StructuredSegmentPayload, StructuredUnit, TranslationBatchResponse, Translator,
+    create_batches, create_translator, encode_structured_payload, parse_structured_payload,
+    GeminiTranslator, KeyManager, LearningNote, NoteCategory, OllamaTranslator, SegmentInput,
+    SegmentTranslation, StructuredSegmentPayload, StructuredUnit, TranslationBatchResponse,
+    Translator,
 };
 pub use validator::{EPUBValidator, ValidationReport};
