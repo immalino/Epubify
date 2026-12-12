@@ -9,8 +9,8 @@ use crate::config::Config;
 use crate::error::{EpubError, Result};
 use crate::glossary::Glossary;
 use crate::translator::{
-    build_mode_instructions, parse_translation_response, requires_structured_output,
-    strip_json_code_fences, SegmentInput, Translator,
+    build_system_instruction_for_config, parse_translation_response, strip_json_code_fences,
+    SegmentInput, Translator,
 };
 
 /// Translates text segments via local Ollama HTTP API (`/api/chat`).
@@ -46,38 +46,7 @@ impl OllamaTranslator {
     }
 
     pub fn build_system_instruction(&self) -> String {
-        let glossary_part = self
-            .glossary
-            .as_ref()
-            .map(Glossary::format_for_prompt)
-            .unwrap_or_default();
-
-        let mode_section = build_mode_instructions(&self.config);
-        let format_line = if requires_structured_output(&self.config) {
-            "Follow the structured JSON output format described below."
-        } else {
-            "Return ONLY valid JSON: {\"translations\": [{\"id\": \"...\", \"text\": \"...\"}]}."
-        };
-
-        let mut instruction = format!(
-            "You are a professional literary translator from {} to {}.\n\
-            Your goal is to accurately convey the meaning of the source text while maintaining a natural, literary tone.\n\
-            Preserve all inline HTML tags (<em>, <strong>, <i>, <b>, <span>, <a>) wrapping the corresponding translated words.\n\
-            {}",
-            self.config.source_lang, self.config.target_lang, format_line
-        );
-
-        if !mode_section.trim().is_empty() {
-            instruction.push_str("\n\n");
-            instruction.push_str(mode_section.trim());
-        }
-
-        if !glossary_part.trim().is_empty() {
-            instruction.push_str("\n\n");
-            instruction.push_str(glossary_part.trim());
-        }
-
-        instruction
+        build_system_instruction_for_config(&self.config, self.glossary.as_ref())
     }
 
     async fn call_chat(
@@ -89,15 +58,18 @@ impl OllamaTranslator {
         let system_instruction = self.build_system_instruction();
 
         let mut user_prompt = format!(
-            "Translate the following segments from {} to {}:\n\n",
+            "Process the following book segments from {} to {}:\n",
             self.config.source_lang, self.config.target_lang
         );
         if let Some(ctx) = prev_context.filter(|s| !s.trim().is_empty()) {
-            user_prompt.push_str(&format!("[Previous context: {}]\n\n", ctx.trim()));
+            user_prompt.push_str(&format!(
+                "\n<previous_context>\n{}\n</previous_context>\n",
+                ctx.trim()
+            ));
         }
         let segments_json =
             serde_json::to_string_pretty(segments).unwrap_or_else(|_| "[]".to_string());
-        user_prompt.push_str(&segments_json);
+        user_prompt.push_str(&format!("\n<book_data>\n{segments_json}\n</book_data>"));
 
         let payload = json!({
             "model": self.config.model,

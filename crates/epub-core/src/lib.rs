@@ -25,11 +25,13 @@ pub use runner::{
     TranslationEvent, TranslationResult, TranslationRunner,
 };
 pub use text_mapper::{
-    auto_close_void_tags, clean_inner_for_prompt, sanitize_xml_entities, ParsedXhtml,
-    TranslatableSegment, XHTMLTextMapper, BLOCK_TAGS, SKIP_TAGS,
+    auto_close_void_tags, clean_inner_for_prompt, sanitize_xml_entities, validate_inline_markup,
+    MarkupValidationResult, ParsedXhtml, TranslatableSegment, XHTMLTextMapper, BLOCK_TAGS,
+    SKIP_TAGS,
 };
 pub use translator::{
-    create_batches, create_translator, GeminiTranslator, KeyManager, OllamaTranslator,
-    SegmentInput, SegmentTranslation, TranslationBatchResponse, Translator,
+    create_batches, create_translator, parse_structured_payload, GeminiTranslator, KeyManager,
+    LearningNote, NoteCategory, OllamaTranslator, SegmentInput, SegmentTranslation,
+    StructuredSegmentPayload, StructuredUnit, TranslationBatchResponse, Translator,
 };
 pub use validator::{EPUBValidator, ValidationReport};

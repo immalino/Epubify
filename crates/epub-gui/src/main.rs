@@ -11,9 +11,9 @@ use std::sync::Arc;
 use eframe::egui;
 use epub_core::config::mask_key;
 use epub_core::{
-    compute_file_hash, create_translator, BilingualOrder, ChannelCallback, CheckpointManager,
-    OnChapterFailure, OutputMode, ProficiencyLevel, Provider, RotateStrategy, SegmentGranularity,
-    TranslateOptions, TranslationEvent, TranslationRunner,
+    compute_file_hash, create_translator, parse_structured_payload, BilingualOrder, ChannelCallback,
+    CheckpointManager, OnChapterFailure, OutputMode, ProficiencyLevel, Provider, RotateStrategy,
+    SegmentGranularity, TranslateOptions, TranslationEvent, TranslationRunner,
 };
 use state::{ActiveTab, AppState};
 use theme::TrelloTheme;
@@ -781,28 +781,78 @@ impl EpubifyApp {
                             theme.card_frame(false).show(ui, |ui| {
                                 theme.pill(ui, &row.id, theme.accent_blue);
                                 ui.add_space(4.0);
-                                ui.columns(2, |cols| {
-                                    cols[0].label(
-                                        egui::RichText::new("Teks Sumber")
-                                            .size(12.0)
-                                            .color(theme.text_muted),
-                                    );
-                                    cols[0].add(
-                                        egui::TextEdit::multiline(&mut row.source_text.as_str())
+                                if let Some(payload) = parse_structured_payload(&row.translated_text)
+                                {
+                                    for item in &payload.items {
+                                        ui.label(egui::RichText::new(&item.orig).strong());
+                                        ui.label(
+                                            egui::RichText::new(&item.trans)
+                                                .color(theme.text_secondary),
+                                        );
+                                        for note in &item.notes {
+                                            ui.add_space(3.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                theme.pill(
+                                                    ui,
+                                                    note.category.label(),
+                                                    theme.label_purple,
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&note.expression)
+                                                        .strong(),
+                                                );
+                                                ui.label(format!("— {}", note.explanation));
+                                            });
+                                            if let Some(ex) = &note.example {
+                                                let mut ex_line = format!("Contoh: {ex}");
+                                                if let Some(ex_tr) = &note.example_translation {
+                                                    ex_line.push_str(&format!(" ({ex_tr})"));
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(ex_line)
+                                                        .italics()
+                                                        .size(12.0)
+                                                        .color(theme.text_muted),
+                                                );
+                                            }
+                                        }
+                                        if let Some(legacy) =
+                                            item.note.as_deref().filter(|s| !s.trim().is_empty())
+                                        {
+                                            ui.label(
+                                                egui::RichText::new(format!("Catatan: {legacy}"))
+                                                    .size(12.0)
+                                                    .color(theme.text_muted),
+                                            );
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                } else {
+                                    ui.columns(2, |cols| {
+                                        cols[0].label(
+                                            egui::RichText::new("Teks Sumber")
+                                                .size(12.0)
+                                                .color(theme.text_muted),
+                                        );
+                                        cols[0].add(
+                                            egui::TextEdit::multiline(
+                                                &mut row.source_text.as_str(),
+                                            )
                                             .desired_width(f32::INFINITY)
                                             .desired_rows(2),
-                                    );
-                                    cols[1].label(
-                                        egui::RichText::new("Terjemahan / Output")
-                                            .size(12.0)
-                                            .color(theme.text_muted),
-                                    );
-                                    cols[1].add(
-                                        egui::TextEdit::multiline(&mut row.translated_text)
-                                            .desired_width(f32::INFINITY)
-                                            .desired_rows(2),
-                                    );
-                                });
+                                        );
+                                        cols[1].label(
+                                            egui::RichText::new("Terjemahan / Output")
+                                                .size(12.0)
+                                                .color(theme.text_muted),
+                                        );
+                                        cols[1].add(
+                                            egui::TextEdit::multiline(&mut row.translated_text)
+                                                .desired_width(f32::INFINITY)
+                                                .desired_rows(2),
+                                        );
+                                    });
+                                }
                             });
                             ui.add_space(6.0);
                         }

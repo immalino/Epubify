@@ -6,7 +6,7 @@ use scraper::Html;
 
 use crate::config::{BilingualOrder, OutputMode};
 use crate::error::{EpubError, Result};
-use crate::translator::{parse_structured_payload, StructuredUnit};
+use crate::translator::{parse_structured_payload, LearningNote, StructuredUnit};
 
 pub const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
 
@@ -415,6 +415,51 @@ fn render_bilingual_pair(orig: &str, trans: &str, order: BilingualOrder) -> Stri
     )
 }
 
+fn render_learning_notes(notes: &[LearningNote], legacy_note: Option<&str>) -> String {
+    let mut items_html = String::new();
+    for note in notes {
+        let expr = recover_or_validate_fragment(note.expression.trim());
+        let expl = recover_or_validate_fragment(note.explanation.trim());
+        if expr.is_empty() || expl.is_empty() {
+            continue;
+        }
+        items_html.push_str(&format!(
+            r#"<span class="epubify-note-item"><span class="epubify-badge">{cat}</span> <strong>{expr}</strong> &#8212; {expl}"#,
+            cat = escape_xml_text(note.category.label()),
+        ));
+        if let Some(ex) = note.example.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let safe_ex = recover_or_validate_fragment(ex);
+            items_html.push_str(&format!(r#"<span class="epubify-example"><em>{safe_ex}</em>"#));
+            if let Some(ex_tr) = note
+                .example_translation
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let safe_ex_tr = recover_or_validate_fragment(ex_tr);
+                items_html.push_str(&format!(" ({safe_ex_tr})"));
+            }
+            items_html.push_str("</span>");
+        }
+        items_html.push_str("</span>");
+    }
+
+    if items_html.is_empty() {
+        if let Some(raw) = legacy_note.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe_note = recover_or_validate_fragment(raw);
+            items_html.push_str(&format!(
+                r#"<span class="epubify-note-item"><strong>Catatan:</strong> {safe_note}</span>"#
+            ));
+        }
+    }
+
+    if items_html.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<span class="epubify-note">{items_html}</span>"#)
+    }
+}
+
 fn render_structured_items(
     items: &[StructuredUnit],
     tag_name: &str,
@@ -440,12 +485,7 @@ fn render_structured_items(
             let mut block = format!(
                 r#"<span class="epubify-primary">{orig}</span><br /><span class="epubify-secondary">{trans}</span>"#
             );
-            if let Some(note) = unit.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let safe_note = recover_or_validate_fragment(note);
-                block.push_str(&format!(
-                    r#"<span class="epubify-note"><strong>Catatan:</strong> {safe_note}</span>"#
-                ));
-            }
+            block.push_str(&render_learning_notes(&unit.notes, unit.note.as_deref()));
             parts.push(block);
         } else {
             parts.push(render_bilingual_pair(&orig, &trans, bilingual_order));
@@ -483,8 +523,12 @@ fn inject_epubify_styles(xhtml: String) -> String {
     let style_block = concat!(
         "<style type=\"text/css\">",
         ".epubify-secondary{display:inline-block;opacity:0.78;font-size:0.94em;margin-top:0.2em;}",
-        ".epubify-note{display:block;margin:0.4em 0 0.75em 0;padding:0.45em 0.75em;",
+        ".epubify-note{display:block;margin:0.45em 0 0.85em 0;padding:0.5em 0.75em;",
         "border-left:3px solid #0C66E4;background:rgba(12,102,228,0.08);font-size:0.88em;}",
+        ".epubify-note-item{display:block;margin:0.25em 0;}",
+        ".epubify-badge{display:inline-block;padding:0.05em 0.4em;border-radius:3px;",
+        "background:#0C66E4;color:#fff;font-size:0.78em;font-weight:bold;margin-right:0.35em;}",
+        ".epubify-example{display:block;margin-top:0.15em;opacity:0.85;}",
         "</style>"
     );
     if let Some(pos) = xhtml.to_ascii_lowercase().find("</head>") {
@@ -495,6 +539,79 @@ fn inject_epubify_styles(xhtml: String) -> String {
         out
     } else {
         xhtml
+    }
+}
+
+/// Deterministic validation report comparing inline HTML markup between source and translation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MarkupValidationResult {
+    pub is_valid: bool,
+    pub missing_tags: Vec<String>,
+    pub altered_links: Vec<String>,
+}
+
+/// Validate that inline tags, nesting, and `<a href="...">` attributes are preserved in `trans_html`.
+pub fn validate_inline_markup(orig_html: &str, trans_html: &str) -> MarkupValidationResult {
+    let orig_wrapped = format!(r#"<div xmlns="{XHTML_NS}">{}</div>"#, sanitize_xml_entities(orig_html));
+    let trans_wrapped = format!(
+        r#"<div xmlns="{XHTML_NS}">{}</div>"#,
+        recover_or_validate_fragment(trans_html)
+    );
+
+    let Ok(orig_doc) = roxmltree::Document::parse(&orig_wrapped) else {
+        return MarkupValidationResult {
+            is_valid: true,
+            ..Default::default()
+        };
+    };
+    let Ok(trans_doc) = roxmltree::Document::parse(&trans_wrapped) else {
+        return MarkupValidationResult {
+            is_valid: false,
+            missing_tags: vec!["invalid_xml".to_string()],
+            altered_links: Vec::new(),
+        };
+    };
+
+    let collect_tags = |doc: &roxmltree::Document<'_>| -> (HashMap<String, usize>, Vec<String>) {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut hrefs = Vec::new();
+        for node in doc.descendants().skip(2) {
+            if node.is_element() {
+                let tag = node.tag_name().name().to_ascii_lowercase();
+                *counts.entry(tag.clone()).or_insert(0) += 1;
+                if tag == "a" {
+                    if let Some(href) = node.attribute("href") {
+                        hrefs.push(href.to_string());
+                    }
+                }
+            }
+        }
+        (counts, hrefs)
+    };
+
+    let (orig_counts, orig_hrefs) = collect_tags(&orig_doc);
+    let (trans_counts, trans_hrefs) = collect_tags(&trans_doc);
+
+    let mut missing_tags = Vec::new();
+    for (tag, &orig_n) in &orig_counts {
+        let trans_n = trans_counts.get(tag).copied().unwrap_or(0);
+        if trans_n < orig_n {
+            missing_tags.push(format!("<{tag}> (expected {orig_n}, got {trans_n})"));
+        }
+    }
+
+    let mut altered_links = Vec::new();
+    for href in &orig_hrefs {
+        if !trans_hrefs.contains(href) {
+            altered_links.push(href.clone());
+        }
+    }
+
+    let is_valid = missing_tags.is_empty() && altered_links.is_empty();
+    MarkupValidationResult {
+        is_valid,
+        missing_tags,
+        altered_links,
     }
 }
 
@@ -652,18 +769,26 @@ mod tests {
         let orig_pos = out_bi_str.find("Hello world.").unwrap();
         assert!(trans_pos < orig_pos);
 
-        // Mode 3: LanguageLearning with structured sentence notes
+        // Mode 3: LanguageLearning with selective structured notes & empty notes
         let payload = encode_structured_payload(&StructuredSegmentPayload {
             items: vec![
                 StructuredUnit {
                     orig: "Hello world.".to_string(),
                     trans: "Halo dunia.".to_string(),
-                    note: Some("Sapaan umum dalam bahasa Inggris.".to_string()),
+                    notes: vec![LearningNote {
+                        category: crate::translator::NoteCategory::Expression,
+                        expression: "Hello world".to_string(),
+                        explanation: "Sapaan umum dalam bahasa Inggris.".to_string(),
+                        example: Some("Hello world, I am back.".to_string()),
+                        example_translation: Some("Halo dunia, aku kembali.".to_string()),
+                    }],
+                    note: None,
                 },
                 StructuredUnit {
-                    orig: "Goodbye moon.".to_string(),
-                    trans: "Selamat tinggal bulan.".to_string(),
-                    note: Some("Ungkapan perpisahan.".to_string()),
+                    orig: "She sat down.".to_string(),
+                    trans: "Dia duduk.".to_string(),
+                    notes: Vec::new(),
+                    note: None,
                 },
             ],
         });
@@ -683,6 +808,27 @@ mod tests {
         let out_learn_str = String::from_utf8(out_learn).unwrap();
         assert!(roxmltree::Document::parse(&out_learn_str).is_ok());
         assert!(out_learn_str.contains("epubify-note"));
+        assert!(out_learn_str.contains("epubify-badge"));
         assert!(out_learn_str.contains("Sapaan umum dalam bahasa Inggris."));
+    }
+
+    #[test]
+    fn test_validate_inline_markup_detects_missing_tags_and_altered_links() {
+        let orig = r#"See <a href="ch2.html"><em>Chapter 2</em></a> and <strong>notes</strong>."#;
+        let ok_trans =
+            r#"Lihat <a href="ch2.html"><em>Bab 2</em></a> dan <strong>catatan</strong>."#;
+        let res_ok = validate_inline_markup(orig, ok_trans);
+        assert!(res_ok.is_valid);
+
+        let missing_em = r#"Lihat <a href="ch2.html">Bab 2</a> dan <strong>catatan</strong>."#;
+        let res_missing = validate_inline_markup(orig, missing_em);
+        assert!(!res_missing.is_valid);
+        assert!(!res_missing.missing_tags.is_empty());
+
+        let altered_href =
+            r#"Lihat <a href="wrong.html"><em>Bab 2</em></a> dan <strong>catatan</strong>."#;
+        let res_href = validate_inline_markup(orig, altered_href);
+        assert!(!res_href.is_valid);
+        assert_eq!(res_href.altered_links, vec!["ch2.html".to_string()]);
     }
 }

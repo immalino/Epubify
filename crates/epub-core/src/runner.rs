@@ -10,7 +10,7 @@ use crate::epub::{parse_chapter_filter, EPUBBuilder, EPUBParser};
 use crate::error::{EpubError, Result};
 use crate::glossary::Glossary;
 use crate::text_mapper::{TranslatableSegment, XHTMLTextMapper};
-use crate::translator::{create_batches, SegmentInput, Translator};
+use crate::translator::{create_batches, extract_context_preview, SegmentInput, Translator};
 use crate::validator::{EPUBValidator, ValidationReport};
 
 /// Real-time events emitted during translation.
@@ -374,7 +374,10 @@ impl TranslationRunner {
                         for (k, v) in cached {
                             chapter_translations.insert(k.clone(), v.clone());
                         }
-                        prev_context = batch.last().and_then(|s| cached.get(&s.id)).cloned();
+                        prev_context = batch
+                            .last()
+                            .and_then(|s| cached.get(&s.id))
+                            .map(|v| extract_context_preview(v));
 
                         callback.on_event(TranslationEvent::BatchComplete {
                             chapter_idx: item.index,
@@ -410,7 +413,7 @@ impl TranslationRunner {
                         prev_context = batch
                             .last()
                             .and_then(|s| translated_map.get(&s.id))
-                            .cloned();
+                            .map(|v| extract_context_preview(v));
                         for (k, v) in &translated_map {
                             chapter_translations.insert(k.clone(), v.clone());
                         }

@@ -5,14 +5,14 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{json, Value};
 
-use crate::config::Config;
+use crate::config::{Config, OutputMode};
 use crate::error::{EpubError, Result};
 use crate::glossary::Glossary;
 use crate::translator::key_manager::{
     extract_gemini_quota_details, GeminiQuotaDetails, KeyManager,
 };
 use crate::translator::{
-    build_mode_instructions, parse_translation_response, requires_structured_output,
+    build_system_instruction_for_config, parse_translation_response, requires_structured_output,
     strip_json_code_fences, SegmentInput, Translator,
 };
 
@@ -57,59 +57,25 @@ impl GeminiTranslator {
     }
 
     pub fn build_system_instruction(&self) -> String {
-        let glossary_part = self
-            .glossary
-            .as_ref()
-            .map(Glossary::format_for_prompt)
-            .unwrap_or_default();
-        let glossary_section = if glossary_part.trim().is_empty() {
-            String::new()
-        } else {
-            format!("\n{}\n", glossary_part.trim())
-        };
-
-        let mode_section = build_mode_instructions(&self.config);
-        let output_format = if requires_structured_output(&self.config) {
-            "## FORMAT OUTPUT\n- Ikuti format JSON terstruktur sesuai instruksi mode di atas.\n- Setiap \"id\" dari input harus muncul tepat satu kali dengan \"items\" tidak kosong."
-        } else {
-            "## FORMAT OUTPUT\n- Kembalikan HANYA JSON valid berbentuk {{\"translations\": [{{\"id\": \"...\", \"text\": \"...\"}}]}}.\n- Setiap \"id\" dari input harus muncul tepat satu kali dan tidak boleh kosong."
-        };
-
-        format!(
-            r#"Anda adalah penerjemah sastra profesional yang berpengalaman menerjemahkan novel dan fiksi dari {src} ke {tgt} untuk penerbit besar. Hasil kerja Anda harus terbaca seperti novel yang memang ditulis dalam {tgt}, bukan seperti hasil terjemahan.
-
-## INPUT
-Anda akan menerima daftar segmen dalam format JSON. Setiap segmen memiliki "id" dan "text".
-
-## PRINSIP PENERJEMAHAN
-1. Kesetiaan isi: terjemahkan seluruh makna secara utuh tanpa meringkas atau mengarang isi baru.
-2. Kealamian bahasa: susun ulang kalimat agar mengalir alami dalam {tgt}.
-3. Gaya dan suara: pertahankan emosi, ritme, sudut pandang (POV), dan register tokoh secara konsisten.
-4. Yang TIDAK diterjemahkan: nama orang, tempat, dan istilah rekaan dunia cerita, kecuali tercantum di glosarium.
-
-## PRESERVASI TAG DAN ENTITAS HTML
-- Pertahankan semua tag inline (<em>, <i>, <strong>, <b>, <span>, <a>, <br/>, <sup>) dengan jumlah, jenis, dan atribut yang sama persis.
-- Pertahankan entitas HTML (&amp;, &nbsp;, &mdash;, dll.) apa adanya.
-{glossary_section}{mode_section}
-{output_format}"#,
-            src = self.config.source_lang,
-            tgt = self.config.target_lang,
-        )
+        build_system_instruction_for_config(&self.config, self.glossary.as_ref())
     }
 
     fn build_request_body(&self, segments: &[SegmentInput], prev_context: Option<&str>) -> Value {
         let mut user_prompt = format!(
-            "Terjemahkan segmen-segmen berikut dari {} ke {} dengan gaya sastra yang alami. Pertahankan tag inline HTML persis pada kata padanannya:\n\n",
+            "Process the following book segments from {} to {} according to your system instructions.\n",
             self.config.source_lang, self.config.target_lang
         );
         if let Some(ctx) = prev_context.filter(|s| !s.trim().is_empty()) {
-            user_prompt.push_str(&format!("[Konteks sebelumnya: {}]\n\n", ctx.trim()));
+            user_prompt.push_str(&format!(
+                "\n<previous_context>\n{}\n</previous_context>\n",
+                ctx.trim()
+            ));
         }
         let payload_json =
             serde_json::to_string_pretty(segments).unwrap_or_else(|_| "[]".to_string());
-        user_prompt.push_str(&payload_json);
+        user_prompt.push_str(&format!("\n<book_data>\n{payload_json}\n</book_data>"));
 
-        let response_schema = if requires_structured_output(&self.config) {
+        let response_schema = if self.config.output_mode == OutputMode::LanguageLearning {
             json!({
                 "type": "OBJECT",
                 "properties": {
@@ -126,7 +92,61 @@ Anda akan menerima daftar segmen dalam format JSON. Setiap segmen memiliki "id" 
                                         "properties": {
                                             "orig": { "type": "STRING" },
                                             "trans": { "type": "STRING" },
-                                            "note": { "type": "STRING" }
+                                            "notes": {
+                                                "type": "ARRAY",
+                                                "items": {
+                                                    "type": "OBJECT",
+                                                    "properties": {
+                                                        "category": {
+                                                            "type": "STRING",
+                                                            "enum": [
+                                                                "vocabulary",
+                                                                "grammar",
+                                                                "phrasal_verb",
+                                                                "idiom",
+                                                                "collocation",
+                                                                "expression",
+                                                                "sentence_structure",
+                                                                "nuance",
+                                                                "literary_style"
+                                                            ]
+                                                        },
+                                                        "expression": { "type": "STRING" },
+                                                        "explanation": { "type": "STRING" },
+                                                        "example": { "type": "STRING" },
+                                                        "example_translation": { "type": "STRING" }
+                                                    },
+                                                    "required": ["category", "expression", "explanation"]
+                                                }
+                                            }
+                                        },
+                                        "required": ["orig", "trans", "notes"]
+                                    }
+                                }
+                            },
+                            "required": ["id", "items"]
+                        }
+                    }
+                },
+                "required": ["translations"]
+            })
+        } else if requires_structured_output(&self.config) {
+            json!({
+                "type": "OBJECT",
+                "properties": {
+                    "translations": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "id": { "type": "STRING" },
+                                "items": {
+                                    "type": "ARRAY",
+                                    "items": {
+                                        "type": "OBJECT",
+                                        "properties": {
+                                            "orig": { "type": "STRING" },
+                                            "trans": { "type": "STRING" }
                                         },
                                         "required": ["orig", "trans"]
                                     }
@@ -229,6 +249,16 @@ Anda akan menerima daftar segmen dalam format JSON. Setiap segmen memiliki "id" 
 
         let json_val: Value = serde_json::from_str(&resp_text)
             .map_err(|e| GeminiCallError::Transient(format!("Invalid JSON from Gemini: {e}")))?;
+
+        if json_val
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            == Some("MAX_TOKENS")
+        {
+            return Err(GeminiCallError::Transient(
+                "Gemini response truncated (MAX_TOKENS); consider reducing batch_size".to_string(),
+            ));
+        }
 
         let raw_text = extract_candidate_text(&json_val).ok_or_else(|| {
             GeminiCallError::Transient("Empty response from Gemini API".to_string())

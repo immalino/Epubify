@@ -28,7 +28,9 @@ impl Respond for DynamicGeminiResponder {
             .unwrap_or("");
 
         let json_start = user_text.find('[').unwrap_or(0);
-        let items: Vec<Value> = serde_json::from_str(&user_text[json_start..]).unwrap_or_default();
+        let json_end = user_text.rfind(']').map(|i| i + 1).unwrap_or(user_text.len());
+        let items: Vec<Value> =
+            serde_json::from_str(&user_text[json_start..json_end]).unwrap_or_default();
 
         let translations: Vec<SegmentTranslation> = items
             .into_iter()
@@ -181,4 +183,91 @@ fn test_dry_run_makes_zero_api_calls() {
     assert!(stats.total_chars >= 1);
     assert!(stats.estimated_tokens >= 1);
     assert!(stats.total_batches >= 1);
+}
+
+#[tokio::test]
+async fn test_end_to_end_language_learning_mode_mock_api() {
+    use epub_core::{OutputMode, ProficiencyLevel, SegmentGranularity};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let input_epub = fixture_path("sample_novel.epub");
+    let output_epub = tmp.path().join("learning.epub");
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::path("/v1beta/models/gemini-3.5-flash-lite:generateContent"))
+        .respond_with(|req: &wiremock::Request| {
+            let body_val: Value = serde_json::from_slice(&req.body).unwrap();
+            let user_text = body_val["contents"][0]["parts"][0]["text"]
+                .as_str()
+                .unwrap();
+            let start = user_text.find('[').unwrap();
+            let end = user_text.rfind(']').unwrap() + 1;
+            let segs: Vec<Value> = serde_json::from_str(&user_text[start..end]).unwrap();
+            let translations: Vec<Value> = segs
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| {
+                    let id = s["id"].as_str().unwrap();
+                    let orig = s["text"].as_str().unwrap();
+                    let notes = if idx == 0 {
+                        json!([])
+                    } else {
+                        json!([{
+                            "category": "collocation",
+                            "expression": "early June",
+                            "explanation": "Kombinasi kata alami untuk menyebut awal bulan Juni.",
+                            "example": "We arrived in early June.",
+                            "example_translation": "Kami tiba pada awal Juni."
+                        }])
+                    };
+                    json!({
+                        "id": id,
+                        "items": [{
+                            "orig": orig,
+                            "trans": format!("[ID] {orig}"),
+                            "notes": notes
+                        }]
+                    })
+                })
+                .collect();
+
+            let resp_text = serde_json::to_string(&json!({ "translations": translations })).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "candidates": [{
+                    "content": { "parts": [{ "text": resp_text }] }
+                }]
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let mut cfg = Config::default_for_provider(Provider::Gemini);
+    cfg.api_keys = vec!["test-key-1".to_string()];
+    cfg.checkpoint_dir = tmp.path().join("cache");
+    cfg.output_mode = OutputMode::LanguageLearning;
+    cfg.granularity = SegmentGranularity::PerSentence;
+    cfg.proficiency_level = ProficiencyLevel::Intermediate;
+
+    let translator = epub_core::GeminiTranslator::new(cfg.clone(), None).with_base_url(server.uri());
+    let result = TranslationRunner::translate_book(
+        &input_epub,
+        Some(&output_epub),
+        &cfg,
+        None,
+        &translator,
+        TranslateOptions {
+            chapter_filter: Some("1".to_string()),
+            run_validation: true,
+            ..Default::default()
+        },
+        &NoopCallback,
+    )
+    .await
+    .expect("language learning translate_book");
+
+    assert_eq!(result.completed_chapters, 1);
+    assert_eq!(result.failed_chapters, 0);
+    assert!(result.validation_report.unwrap().is_valid);
+    assert!(output_epub.is_file());
 }
